@@ -1,3 +1,5 @@
+## This project was made by antigravity for the sole puprose of backing up repos fully for the "newly released game"(manual testing was done, check my kalinka repo(its just vodka), below is the ai generated readme.
+
 # GitVault — Full GitHub Repository Backup & Restore
 
 GitVault is a local TypeScript / Node.js web app and CLI tool that creates complete, portable offline backups of GitHub repositories—and can restore an entire repository (code, branches, tags, settings, issues, pull requests, and releases) back to GitHub—including:
