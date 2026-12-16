@@ -1,0 +1,624 @@
+<!DOCTYPE html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>GitVault — GitHub Repository Backup & Offline Inspector</title>
+    <link rel="stylesheet" href="/styles.css" />
+  </head>
+  <body>
+    <header class="topbar">
+      <div class="topbar-inner">
+        <div class="brand">
+          <div class="brand-icon" aria-hidden="true">
+            <svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="2">
+              <path d="M12 2L3 7v10l9 5 9-5V7l-9-5z" />
+              <path d="M12 22V12" />
+              <path d="M21 7l-9 5-9-5" />
+            </svg>
+          </div>
+          <div>
+            <span class="brand-name">GitVault</span>
+            <span class="brand-sub">GitHub Full Repository Backup</span>
+          </div>
+        </div>
+
+        <nav class="nav-tabs" aria-label="Primary navigation">
+          <button class="nav-tab active" data-view="new-backup" id="tab-new-backup">
+            New Backup
+          </button>
+          <button class="nav-tab" data-view="saved-backups" id="tab-saved-backups">
+            Saved Backups <span class="badge" id="archives-count-badge">0</span>
+          </button>
+          <button class="nav-tab" data-view="restore" id="tab-restore">
+            Restore to GitHub
+          </button>
+        </nav>
+
+        <div class="rate-pills">
+          <div
+            class="rate-pill rate-pill-static"
+            id="secondary-limit-pill"
+            title="Estimated local GitHub secondary write limit (80 POSTs/min, 500 POSTs/hr, 900 pts/min)"
+          >
+            <span class="dot" id="secondary-limit-dot"></span>
+            <span id="secondary-limit-text">Writes: 0/80 min &bull; 0/500 hr</span>
+          </div>
+          <button type="button" class="rate-pill" id="rate-limit-pill" title="GitHub primary API rate limit — click to refresh">
+            <span class="dot"></span>
+            <span id="rate-limit-text">API: Ready</span>
+          </button>
+        </div>
+      </div>
+    </header>
+
+    <main class="container">
+      <!-- NEW BACKUP VIEW -->
+      <section id="view-new-backup" class="view active">
+        <div class="grid-two">
+          <div class="card">
+            <div class="card-header">
+              <h1>Back Up a GitHub Repository</h1>
+              <p class="muted">
+                Creates a complete local archive with full git history (all branches &amp; tags),
+                files, bug reports (issues &amp; comments), and merge requests (PRs, reviews, inline comments &amp; diffs).
+              </p>
+            </div>
+
+            <form id="backup-form" class="form">
+              <div class="field">
+                <label for="repo-input">Repository (<code>owner/repo</code> or GitHub URL)</label>
+                <input
+                  id="repo-input"
+                  name="repo"
+                  type="text"
+                  placeholder="e.g. facebook/react or https://github.com/owner/repo"
+                  required
+                  autocomplete="off"
+                />
+                <div class="field-hint" id="repo-validation"></div>
+              </div>
+
+              <div class="field">
+                <label for="token-input">
+                  GitHub Personal Access Token <span class="muted">(optional for public repos)</span>
+                </label>
+                <div class="input-with-action">
+                  <input
+                    id="token-input"
+                    name="token"
+                    type="password"
+                    placeholder="ghp_... or github_pat_..."
+                    autocomplete="off"
+                  />
+                  <button type="button" class="btn btn-ghost btn-sm" id="toggle-token-btn">Show</button>
+                  <button type="button" class="btn btn-ghost btn-sm" id="clear-token-btn">Clear</button>
+                </div>
+                <div class="field-hint" id="token-hint">
+                  Required for private repos and recommended to raise the GitHub API limit from 60 to 5,000 req/hr
+                  (<a href="https://github.com/settings/tokens" target="_blank" rel="noopener noreferrer">create a token in GitHub Settings</a>).
+                  Saved locally in your backups folder (never included in backup archives or manifests).
+                  <span id="token-save-status" class="ok"></span>
+                </div>
+              </div>
+
+              <div class="field">
+                <label for="output-dir-input">Output Directory</label>
+                <input id="output-dir-input" name="outputDir" type="text" required />
+              </div>
+
+              <div class="field">
+                <label>What to Include</label>
+                <div class="checkbox-grid">
+                  <label class="check-card">
+                    <input type="checkbox" name="includeGitMirror" checked />
+                    <div>
+                      <strong>Full Git Mirror</strong>
+                      <span>All branches, tags, commits (<code>repo.git</code>)</span>
+                    </div>
+                  </label>
+                  <label class="check-card">
+                    <input type="checkbox" name="includeBundle" checked />
+                    <div>
+                      <strong>Portable Git Bundle</strong>
+                      <span>Single-file <code>repo.bundle</code> restore</span>
+                    </div>
+                  </label>
+                  <label class="check-card">
+                    <input type="checkbox" name="includeFilesSnapshot" checked />
+                    <div>
+                      <strong>Files Snapshot</strong>
+                      <span>Browsable working-tree files</span>
+                    </div>
+                  </label>
+                  <label class="check-card">
+                    <input type="checkbox" name="includeIssues" checked />
+                    <div>
+                      <strong>Bug Reports (Issues)</strong>
+                      <span>All open &amp; closed issues + comments</span>
+                    </div>
+                  </label>
+                  <label class="check-card">
+                    <input type="checkbox" name="includePullRequests" checked />
+                    <div>
+                      <strong>Merge Requests (PRs)</strong>
+                      <span>PRs, reviews, inline comments, commits</span>
+                    </div>
+                  </label>
+                  <label class="check-card">
+                    <input type="checkbox" name="includePrDiffs" checked />
+                    <div>
+                      <strong>PR Diffs &amp; Patches</strong>
+                      <span>Raw <code>.diff</code> and <code>.patch</code> files</span>
+                    </div>
+                  </label>
+                  <label class="check-card">
+                    <input type="checkbox" name="generateMarkdown" checked />
+                    <div>
+                      <strong>Markdown Archive</strong>
+                      <span>Human-readable offline docs</span>
+                    </div>
+                  </label>
+                  <label class="check-card">
+                    <input type="checkbox" name="createZip" checked />
+                    <div>
+                      <strong>Portable ZIP Export</strong>
+                      <span>Compressed <code>.zip</code> archive</span>
+                    </div>
+                  </label>
+                  <label class="check-card">
+                    <input type="checkbox" name="includeReleases" />
+                    <div>
+                      <strong>Releases Metadata</strong>
+                      <span>Release notes &amp; tags</span>
+                    </div>
+                  </label>
+                  <label class="check-card">
+                    <input type="checkbox" name="includeReleaseAssets" />
+                    <div>
+                      <strong>Release Binary Assets</strong>
+                      <span>Download attached binaries</span>
+                    </div>
+                  </label>
+                  <label class="check-card">
+                    <input type="checkbox" name="includeWiki" />
+                    <div>
+                      <strong>Repository Wiki</strong>
+                      <span>Clone <code>.wiki.git</code> if present</span>
+                    </div>
+                  </label>
+                </div>
+              </div>
+
+              <div class="form-actions">
+                <button type="submit" class="btn btn-primary" id="start-backup-btn">
+                  Start Backup
+                </button>
+              </div>
+            </form>
+          </div>
+
+          <div class="card progress-card" id="progress-panel">
+            <div class="card-header row-between">
+              <div>
+                <h2>Backup Progress</h2>
+                <p class="muted" id="job-subtitle">Configure a repository and click Start Backup.</p>
+              </div>
+              <button type="button" class="btn btn-danger btn-sm hidden" id="cancel-job-btn">
+                Cancel
+              </button>
+            </div>
+
+            <div class="progress-bar-wrap">
+              <div class="progress-bar-fill" id="progress-bar-fill" style="width: 0%"></div>
+            </div>
+            <div class="row-between progress-meta">
+              <span id="progress-stage-label">Idle</span>
+              <span id="progress-percent-label">0%</span>
+            </div>
+
+            <div class="stage-pills" id="stage-pills"></div>
+
+            <div class="live-stats hidden" id="live-stats"></div>
+
+            <div class="completed-actions hidden" id="completed-actions">
+              <button type="button" class="btn btn-primary" id="browse-completed-btn">
+                Browse Backup
+              </button>
+              <a class="btn btn-secondary hidden" id="download-completed-zip-btn" href="#">
+                Download ZIP
+              </a>
+            </div>
+
+            <div class="log-box-header">
+              <span>Live Activity Log</span>
+            </div>
+            <pre class="log-box" id="log-box">Waiting to start...</pre>
+          </div>
+        </div>
+      </section>
+
+      <!-- SAVED BACKUPS & INSPECTOR VIEW -->
+      <section id="view-saved-backups" class="view">
+        <div id="archives-list-panel">
+          <div class="row-between section-header">
+            <div>
+              <h1>Saved Backups</h1>
+              <p class="muted" id="archives-dir-label"></p>
+            </div>
+            <button type="button" class="btn btn-secondary btn-sm" id="refresh-archives-btn">
+              Refresh
+            </button>
+          </div>
+
+          <div id="archives-grid" class="archives-grid"></div>
+        </div>
+
+        <div id="inspector-panel" class="hidden">
+          <div class="inspector-header card">
+            <div class="row-between">
+              <div class="row-gap">
+                <button type="button" class="btn btn-ghost btn-sm" id="back-to-archives-btn">
+                  &larr; All Backups
+                </button>
+                <div>
+                  <h1 id="inspector-title">Repository</h1>
+                  <p class="muted" id="inspector-subtitle"></p>
+                </div>
+              </div>
+              <div class="row-gap">
+                <button type="button" class="btn btn-primary btn-sm" id="inspector-restore-btn">Restore to GitHub</button>
+                <a class="btn btn-secondary btn-sm" id="inspector-zip-btn" href="#">Download ZIP</a>
+              </div>
+            </div>
+
+            <div class="sub-tabs" id="inspector-tabs">
+              <button class="sub-tab active" data-subtab="overview">Overview</button>
+              <button class="sub-tab" data-subtab="files">Files</button>
+              <button class="sub-tab" data-subtab="issues">
+                Bug Reports <span class="badge" id="inspector-issues-count">0</span>
+              </button>
+              <button class="sub-tab" data-subtab="pulls">
+                Merge Requests <span class="badge" id="inspector-pulls-count">0</span>
+              </button>
+            </div>
+          </div>
+
+          <div id="subtab-overview" class="subtab-content active"></div>
+
+          <div id="subtab-files" class="subtab-content">
+            <div class="card">
+              <div class="breadcrumbs" id="files-breadcrumbs"></div>
+              <div class="files-split">
+                <div class="file-list" id="files-list"></div>
+                <div class="file-viewer" id="file-viewer">
+                  <div class="empty-state">Select a file on the left to inspect its contents.</div>
+                </div>
+              </div>
+            </div>
+          </div>
+
+          <div id="subtab-issues" class="subtab-content">
+            <div class="card">
+              <div class="filter-bar">
+                <input
+                  type="search"
+                  id="issues-search"
+                  placeholder="Search issues by title, #number, author, or label..."
+                />
+                <div class="filter-pills" id="issues-state-pills">
+                  <button class="filter-pill active" data-state="all">All</button>
+                  <button class="filter-pill" data-state="open">Open</button>
+                  <button class="filter-pill" data-state="closed">Closed</button>
+                </div>
+              </div>
+              <div class="master-detail">
+                <div class="item-list" id="issues-list"></div>
+                <div class="item-detail" id="issue-detail">
+                  <div class="empty-state">Select a bug report to view its description and comments.</div>
+                </div>
+              </div>
+            </div>
+          </div>
+
+          <div id="subtab-pulls" class="subtab-content">
+            <div class="card">
+              <div class="filter-bar">
+                <input
+                  type="search"
+                  id="pulls-search"
+                  placeholder="Search PRs by title, #number, author, or branch..."
+                />
+                <div class="filter-pills" id="pulls-state-pills">
+                  <button class="filter-pill active" data-state="all">All</button>
+                  <button class="filter-pill" data-state="open">Open</button>
+                  <button class="filter-pill" data-state="merged">Merged</button>
+                  <button class="filter-pill" data-state="closed">Closed</button>
+                </div>
+              </div>
+              <div class="master-detail">
+                <div class="item-list" id="pulls-list"></div>
+                <div class="item-detail" id="pull-detail">
+                  <div class="empty-state">Select a merge request to view reviews, comments, files, and diffs.</div>
+                </div>
+              </div>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- RESTORE TO GITHUB VIEW -->
+      <section id="view-restore" class="view">
+        <div class="grid-two">
+          <div class="card">
+            <div class="card-header">
+              <h1>Restore Backup to GitHub</h1>
+              <p class="muted">
+                Load an entire GitVault backup back into a new or existing GitHub repository—branches, tags,
+                commits, settings, labels, milestones, bug reports, merge requests, and releases.
+              </p>
+            </div>
+
+            <form id="restore-form" class="form">
+              <div class="field">
+                <label for="restore-archive-select">Source Backup Archive</label>
+                <div class="input-with-action">
+                  <select id="restore-archive-select" name="archiveId" required>
+                    <option value="">Select a saved backup...</option>
+                  </select>
+                  <input type="file" id="import-zip-input" accept=".zip" class="hidden" />
+                  <button type="button" class="btn btn-secondary btn-sm" id="import-zip-btn">
+                    Import .zip
+                  </button>
+                </div>
+                <div class="field-hint" id="import-zip-status">
+                  Choose a saved backup or upload a <code>.zip</code> archive exported by GitVault.
+                </div>
+                <div class="backup-preview-box hidden" id="restore-backup-preview"></div>
+              </div>
+
+              <div class="field">
+                <label for="restore-target-repo">Target GitHub Repository (<code>owner/repo</code> or URL)</label>
+                <input
+                  id="restore-target-repo"
+                  name="targetRepo"
+                  type="text"
+                  placeholder="e.g. your-username/restored-repo"
+                  required
+                  autocomplete="off"
+                />
+                <div class="field-hint" id="restore-repo-validation"></div>
+              </div>
+
+              <div class="row-between" style="gap: 12px;">
+                <label class="check-card" style="flex: 1;">
+                  <input type="checkbox" name="createIfMissing" checked />
+                  <div>
+                    <strong>Create Repo If Missing</strong>
+                    <span>Automatically create target repo under your account or org</span>
+                  </div>
+                </label>
+                <div class="field" style="min-width: 170px; margin: 0;">
+                  <label for="restore-visibility-select" style="font-size: 12px; margin-bottom: 4px;">Visibility (on create)</label>
+                  <select id="restore-visibility-select" name="visibility">
+                    <option value="same">Same as backup</option>
+                    <option value="private">Private</option>
+                    <option value="public">Public</option>
+                  </select>
+                </div>
+              </div>
+
+              <div class="field">
+                <label for="restore-token-input">
+                  GitHub Personal Access Token <span class="muted">(required for creating/pushing)</span>
+                </label>
+                <div class="input-with-action">
+                  <input
+                    id="restore-token-input"
+                    name="token"
+                    type="password"
+                    placeholder="ghp_... or github_pat_..."
+                    autocomplete="off"
+                  />
+                  <button type="button" class="btn btn-ghost btn-sm" id="toggle-restore-token-btn">Show</button>
+                  <button type="button" class="btn btn-ghost btn-sm" id="clear-restore-token-btn">Clear</button>
+                </div>
+                <div class="field-hint" id="restore-token-hint">
+                  Needs <code>repo</code> scope (or fine-grained <strong>Contents</strong>, <strong>Issues</strong>,
+                  <strong>Pull requests</strong>, and <strong>Administration</strong> Read &amp; Write).
+                  <a href="https://github.com/settings/tokens" target="_blank" rel="noopener noreferrer">Create a token in GitHub Settings</a>.
+                  Saved locally in your backups folder (never included in backup archives or manifests).
+                  <span id="restore-token-save-status" class="ok"></span>
+                </div>
+              </div>
+
+              <div class="field">
+                <label>What to Restore</label>
+                <div class="checkbox-grid">
+                  <label class="check-card">
+                    <input type="checkbox" name="restoreGit" checked />
+                    <div>
+                      <strong>Git History &amp; Default Branch</strong>
+                      <span>Push all branches, tags &amp; commits</span>
+                    </div>
+                  </label>
+                  <label class="check-card">
+                    <input type="checkbox" name="forcePush" checked />
+                    <div>
+                      <strong>Force Push Refs</strong>
+                      <span>Overwrite target branches/tags if needed</span>
+                    </div>
+                  </label>
+                  <label class="check-card">
+                    <input type="checkbox" name="restoreRepoSettings" checked />
+                    <div>
+                      <strong>Settings &amp; Topics</strong>
+                      <span>Description, homepage &amp; topics</span>
+                    </div>
+                  </label>
+                  <label class="check-card">
+                    <input type="checkbox" name="restoreLabels" checked />
+                    <div>
+                      <strong>Labels</strong>
+                      <span>Names, hex colors &amp; descriptions</span>
+                    </div>
+                  </label>
+                  <label class="check-card">
+                    <input type="checkbox" name="restoreMilestones" checked />
+                    <div>
+                      <strong>Milestones</strong>
+                      <span>Titles, due dates &amp; open/closed state</span>
+                    </div>
+                  </label>
+                  <label class="check-card">
+                    <input type="checkbox" name="restoreIssues" checked />
+                    <div>
+                      <strong>Bug Reports (Issues)</strong>
+                      <span>Issues, comments, labels &amp; states</span>
+                    </div>
+                  </label>
+                  <label class="check-card">
+                    <input type="checkbox" name="restorePullRequests" checked />
+                    <div>
+                      <strong>Merge Requests (PRs)</strong>
+                      <span>PRs, reviews, inline &amp; thread comments</span>
+                    </div>
+                  </label>
+                  <label class="check-card">
+                    <input type="checkbox" name="restoreClosedPrsAsRealPrs" checked />
+                    <div>
+                      <strong>Recreate Closed/Merged PRs</strong>
+                      <span>Replay as real PRs without altering main</span>
+                    </div>
+                  </label>
+                  <label class="check-card">
+                    <input type="checkbox" name="restoreReleases" checked />
+                    <div>
+                      <strong>Releases &amp; Assets</strong>
+                      <span>Release notes &amp; binary attachments</span>
+                    </div>
+                  </label>
+                  <label class="check-card">
+                    <input type="checkbox" name="restoreWiki" checked />
+                    <div>
+                      <strong>Repository Wiki</strong>
+                      <span>Push <code>wiki.git</code> if backed up</span>
+                    </div>
+                  </label>
+                </div>
+              </div>
+
+              <div class="field">
+                <label>Speed &amp; Parallelism</label>
+                <div class="checkbox-grid" style="margin-bottom: 10px;">
+                  <label class="check-card">
+                    <input type="checkbox" name="inlineComments" checked />
+                    <div>
+                      <strong>Inline Comments into Body</strong>
+                      <span>5–10&times; faster; avoids GitHub's 500/hr comment cap</span>
+                    </div>
+                  </label>
+                  <label class="check-card">
+                    <input type="checkbox" name="preserveNumberOrder" checked />
+                    <div>
+                      <strong>Preserve Exact <code>#number</code> Order</strong>
+                      <span>Uncheck to create issues &amp; PRs in full parallel</span>
+                    </div>
+                  </label>
+                </div>
+                <div class="row-between" style="gap: 12px;">
+                  <div class="field" style="flex: 1; margin: 0;">
+                    <label for="restore-concurrency-input" style="font-size: 12px; margin-bottom: 4px;">Parallel Workers (1–10)</label>
+                    <input
+                      id="restore-concurrency-input"
+                      name="concurrency"
+                      type="number"
+                      min="1"
+                      max="10"
+                      value="4"
+                      style="width:100%;padding:9px 12px;background:var(--bg);color:var(--text);border:1px solid var(--border);border-radius:6px;font-size:14px;"
+                    />
+                  </div>
+                  <div class="field" style="flex: 1; margin: 0;">
+                    <label for="restore-delay-input" style="font-size: 12px; margin-bottom: 4px;">POST Delay (ms)</label>
+                    <input
+                      id="restore-delay-input"
+                      name="writeDelayMs"
+                      type="number"
+                      min="0"
+                      max="5000"
+                      step="50"
+                      value="750"
+                      style="width:100%;padding:9px 12px;background:var(--bg);color:var(--text);border:1px solid var(--border);border-radius:6px;font-size:14px;"
+                    />
+                  </div>
+                </div>
+                <div class="field-hint">
+                  ~750ms matches GitHub's ~80 POSTs/min limit. Rate limits automatically pause &amp; retry, and re-running skips already-restored items.
+                </div>
+              </div>
+
+              <div class="info-callout">
+                <strong>Fidelity note:</strong> Git commits, branches, tags, files, labels, milestones, and releases are
+                restored identically. Because GitHub's API attributes newly created issues, PRs, and comments to the token
+                owner with current timestamps, GitVault adds a clear attribution header with each item's original
+                <code>@author</code>, timestamp, and <code>#number</code>, and replays issues and PRs in separate stages in chronological order.
+              </div>
+
+              <div class="form-actions">
+                <button type="submit" class="btn btn-primary" id="start-restore-btn">
+                  Restore Everything to GitHub
+                </button>
+              </div>
+            </form>
+          </div>
+
+          <div class="card progress-card" id="restore-progress-panel">
+            <div class="card-header row-between">
+              <div>
+                <h2>Restore Progress</h2>
+                <p class="muted" id="restore-job-subtitle">Select a backup and target repository to begin.</p>
+              </div>
+              <button type="button" class="btn btn-danger btn-sm hidden" id="cancel-restore-btn">
+                Cancel
+              </button>
+            </div>
+
+            <div class="progress-bar-wrap">
+              <div class="progress-bar-fill" id="restore-progress-bar-fill" style="width: 0%"></div>
+            </div>
+            <div class="row-between progress-meta">
+              <span id="restore-progress-stage-label">Idle</span>
+              <span id="restore-progress-percent-label">0%</span>
+            </div>
+
+            <div class="stage-pills" id="restore-stage-pills"></div>
+
+            <div class="live-stats hidden" id="restore-live-stats"></div>
+
+            <div class="completed-actions hidden" id="restore-completed-actions">
+              <a
+                class="btn btn-primary"
+                id="open-restored-repo-btn"
+                href="#"
+                target="_blank"
+                rel="noopener noreferrer"
+              >
+                Open Restored Repo on GitHub &nearr;
+              </a>
+            </div>
+
+            <div class="restore-warnings hidden" id="restore-warnings-box"></div>
+
+            <div class="log-box-header">
+              <span>Live Activity Log</span>
+            </div>
+            <pre class="log-box" id="restore-log-box">Waiting to start...</pre>
+          </div>
+        </div>
+      </section>
+    </main>
+
+    <script type="module" src="/app.js"></script>
+  </body>
+</html>
