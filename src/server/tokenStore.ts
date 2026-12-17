@@ -47,6 +47,8 @@ async function writeConfigFile(configDir: string, data: TokenConfigFile): Promis
     data.secondaryHistory &&
       (data.secondaryHistory.postTimestamps.length > 0 ||
         data.secondaryHistory.mutationTimestamps.length > 0 ||
+        typeof data.secondaryHistory.hourWindowStart === 'number' ||
+        (typeof data.secondaryHistory.postsInHourWindow === 'number' && data.secondaryHistory.postsInHourWindow > 0) ||
         typeof data.secondaryHistory.hourlyBlockedUntil === 'number')
   );
   const hasLastRestore = Boolean(data.lastRestoreJob);
@@ -130,6 +132,14 @@ export async function loadSecondaryHistory(configDir: string): Promise<Secondary
     mutationTimestamps: Array.isArray(raw?.mutationTimestamps)
       ? raw.mutationTimestamps.filter((n) => typeof n === 'number' && Number.isFinite(n))
       : [],
+    hourWindowStart:
+      typeof raw?.hourWindowStart === 'number' && Number.isFinite(raw.hourWindowStart)
+        ? raw.hourWindowStart
+        : null,
+    postsInHourWindow:
+      typeof raw?.postsInHourWindow === 'number' && Number.isFinite(raw.postsInHourWindow) && raw.postsInHourWindow >= 0
+        ? Math.trunc(raw.postsInHourWindow)
+        : undefined,
     hourlyBlockedUntil:
       typeof raw?.hourlyBlockedUntil === 'number' && Number.isFinite(raw.hourlyBlockedUntil)
         ? raw.hourlyBlockedUntil

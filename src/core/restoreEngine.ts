@@ -335,6 +335,110 @@ function getLabelNames(labels: Array<GitHubLabel | string> | undefined): string[
     .filter(Boolean);
 }
 
+const REMOVED_TITLE_PREFIX = '[Removed from backup] ';
+const REMOVED_BODY_NOTICE =
+  '> **Removed in newer GitVault backup** — This item no longer exists in the latest backup.\n\n';
+
+function normalizeBodyForCompare(body: string | null | undefined): string {
+  return (body ?? '').replace(/\r\n/g, '\n').trim();
+}
+
+function sameLabelSet(a: string[], b: string[]): boolean {
+  const normA = Array.from(new Set(a.map((s) => s.toLowerCase()))).sort();
+  const normB = Array.from(new Set(b.map((s) => s.toLowerCase()))).sort();
+  if (normA.length !== normB.length) return false;
+  for (let i = 0; i < normA.length; i++) {
+    if (normA[i] !== normB[i]) return false;
+  }
+  return true;
+}
+
+function buildIssueSyncExpected(
+  record: IssueBackupRecord,
+  milestoneMap: Map<number, number>,
+  inlineComments: boolean
+): {
+  title: string;
+  body: string;
+  labels: string[];
+  milestone: number | null;
+  state: 'open' | 'closed';
+  stateReason?: 'completed' | 'not_planned' | 'reopened';
+} {
+  const { issue, comments } = record;
+  const header = formatAttributionHeader('Issue', issue.number, issue.user?.login ?? 'ghost', issue.created_at);
+  const rawBody = `${header}\n\n${issue.body?.trim() ? neutralizeMentions(issue.body) : '_No description provided._'}`;
+  const body = inlineComments
+    ? buildBodyWithInlinedComments(
+        rawBody,
+        `Restored Comments (${comments.length})`,
+        comments.map((c) => formatCommentBlock(c))
+      ).body
+    : rawBody;
+  return {
+    title: normalizeTitle(issue.title, `Restored Issue #${issue.number}`),
+    body,
+    labels: getLabelNames(issue.labels),
+    milestone: issue.milestone ? (milestoneMap.get(issue.milestone.number) ?? null) : null,
+    state: issue.state === 'closed' ? 'closed' : 'open',
+    stateReason: validStateReason(issue.state_reason),
+  };
+}
+
+function buildPrSyncExpected(
+  record: PullRequestBackupRecord,
+  milestoneMap: Map<number, number>,
+  inlineComments: boolean,
+  isNativePr: boolean
+): {
+  title: string;
+  body: string;
+  labels: string[];
+  milestone: number | null;
+  state: 'open' | 'closed';
+} {
+  const pr = record.pullRequest;
+  const isOpenPr = pr.state === 'open' && !pr.merged_at;
+  if (isNativePr) {
+    const reviewDigest = formatReviewSummaryComment(record);
+    const allPrCommentBlocks: string[] = [
+      ...(reviewDigest ? [reviewDigest] : []),
+      ...record.comments.map((c) => formatCommentBlock(c)),
+    ];
+    const basePrBody = formatPrBody(record);
+    const body = inlineComments
+      ? buildBodyWithInlinedComments(
+          basePrBody,
+          `Restored Reviews & Comments (${record.reviews.length + record.reviewComments.length + record.comments.length})`,
+          allPrCommentBlocks
+        ).body
+      : basePrBody;
+    return {
+      title: normalizeTitle(pr.title, `Restored PR #${pr.number}`),
+      body,
+      labels: getLabelNames(pr.labels),
+      milestone: pr.milestone ? (milestoneMap.get(pr.milestone.number) ?? null) : null,
+      state: isOpenPr ? 'open' : 'closed',
+    };
+  }
+
+  const baseFallbackBody = formatPrFallbackIssueBody(record, true);
+  const body = inlineComments
+    ? buildBodyWithInlinedComments(
+        baseFallbackBody,
+        `Restored Conversation Comments (${record.comments.length})`,
+        record.comments.map((c) => formatCommentBlock(c))
+      ).body
+    : baseFallbackBody;
+  return {
+    title: normalizeTitle(`[PR #${pr.number}] ${pr.title}`, `Restored PR #${pr.number}`),
+    body,
+    labels: Array.from(new Set([...getLabelNames(pr.labels), 'restored-pr'])),
+    milestone: pr.milestone ? (milestoneMap.get(pr.milestone.number) ?? null) : null,
+    state: isOpenPr ? 'open' : 'closed',
+  };
+}
+
 interface PreparedPrPlan {
   isOpenPr: boolean;
   mode: 'open-pr' | 'closed-pr' | 'fallback';
@@ -353,6 +457,7 @@ export async function runRestore(
   const concurrency = Math.max(1, Math.min(10, Math.trunc(options.concurrency ?? 4)));
   const inlineComments = options.inlineComments ?? true;
   const preserveNumberOrder = options.preserveNumberOrder ?? true;
+  const syncExisting = Boolean(options.syncExisting);
   const writeDelayMs = Math.max(0, options.writeDelayMs ?? 750);
   const warnings: string[] = [];
   const numberMap: Record<number, number> = {};
@@ -374,13 +479,22 @@ export async function runRestore(
     branchesPushed: 0,
     tagsPushed: 0,
     labelsRestored: 0,
+    labelsRemoved: 0,
     milestonesRestored: 0,
+    milestonesUpdated: 0,
+    milestonesRemoved: 0,
     issuesRestored: 0,
+    issuesUpdated: 0,
+    issuesRemoved: 0,
     issueCommentsRestored: 0,
     pullRequestsRestored: 0,
+    pullRequestsUpdated: 0,
+    pullRequestsRemoved: 0,
     pullRequestsFallbackAsIssues: 0,
     prCommentsRestored: 0,
     releasesRestored: 0,
+    releasesUpdated: 0,
+    releasesRemoved: 0,
     releaseAssetsUploaded: 0,
     tempBranchesCleaned: 0,
   };
@@ -553,6 +667,7 @@ export async function runRestore(
         const pushRes = await pushBranchesAndTags(bareDir, gitRemoteUrl, {
           token,
           force: options.forcePush,
+          prune: syncExisting && options.forcePush,
           onLog: log,
           signal,
         });
@@ -590,7 +705,13 @@ export async function runRestore(
         try {
           if (!(await isBareRepoEmpty(wikiDir, signal))) {
             const wikiUrl = buildGitRemoteUrl(options.gitBaseUrl, parsedTarget.owner, parsedTarget.repo, '.wiki.git');
-            await pushBranchesAndTags(wikiDir, wikiUrl, { token, force: options.forcePush, onLog: log, signal });
+            await pushBranchesAndTags(wikiDir, wikiUrl, {
+              token,
+              force: options.forcePush,
+              prune: syncExisting && options.forcePush,
+              onLog: log,
+              signal,
+            });
             log('Restored repository wiki.');
           }
         } catch (err) {
@@ -611,7 +732,7 @@ export async function runRestore(
       progress({ stage: 'labels-milestones', message: 'Restoring labels and milestones...', percent: 38 });
     }
 
-    if (options.restoreLabels && backedLabels.length > 0) {
+    if (options.restoreLabels && (backedLabels.length > 0 || (syncExisting && !createdRepo))) {
       try {
         const currentLabels = await client.getPaginated<GitHubLabel>(
           `/repos/${parsedTarget.owner}/${parsedTarget.repo}/labels`
@@ -648,7 +769,24 @@ export async function runRestore(
           }
           stats.labelsRestored += 1;
         });
-        log(`Restored ${stats.labelsRestored} labels.`);
+
+        if (syncExisting && !createdRepo) {
+          const backedLower = new Set(backedLabels.map((l) => l.name.toLowerCase()));
+          const removedLabels = currentLabels.filter(
+            (l) => !backedLower.has(l.name.toLowerCase()) && !(options.restorePullRequests && l.name.toLowerCase() === 'restored-pr')
+          );
+          await runWithConcurrency(removedLabels, concurrency, signal, async (lbl) => {
+            await client.deleteRequest(
+              `/repos/${parsedTarget.owner}/${parsedTarget.repo}/labels/${encodeURIComponent(lbl.name)}`
+            );
+            existingLabelNames.delete(lbl.name);
+            stats.labelsRemoved += 1;
+          });
+        }
+
+        log(
+          `Restored ${stats.labelsRestored} labels${stats.labelsRemoved > 0 ? ` (removed ${stats.labelsRemoved} obsolete)` : ''}.`
+        );
       } catch (err) {
         if ((err as Error).name === 'AbortError') throw err;
         const msg = `Label restoration warning: ${(err as Error).message}`;
@@ -657,7 +795,7 @@ export async function runRestore(
       }
     }
 
-    if (options.restoreMilestones && backedMilestones.length > 0) {
+    if (options.restoreMilestones && (backedMilestones.length > 0 || (syncExisting && !createdRepo))) {
       try {
         const currentMilestones = await client.getPaginated<GitHubMilestone>(
           `/repos/${parsedTarget.owner}/${parsedTarget.repo}/milestones?state=all`
@@ -673,6 +811,24 @@ export async function runRestore(
           const existing = byTitle.get(ms.title);
           if (existing) {
             milestoneMap.set(ms.number, existing.number);
+            if (syncExisting) {
+              const targetState = ms.state === 'closed' ? 'closed' : 'open';
+              const sameState = existing.state === targetState;
+              const sameDesc = (existing.description ?? '') === (ms.description ?? '');
+              const sameDue = (existing.due_on ?? '').slice(0, 10) === (ms.due_on ?? '').slice(0, 10);
+              if (!sameState || !sameDesc || !sameDue) {
+                await client.patchJson(
+                  `/repos/${parsedTarget.owner}/${parsedTarget.repo}/milestones/${existing.number}`,
+                  {
+                    title: ms.title,
+                    state: targetState,
+                    description: ms.description ?? '',
+                    due_on: ms.due_on ?? null,
+                  }
+                );
+                stats.milestonesUpdated += 1;
+              }
+            }
             continue;
           }
           const created = await client.postJson<GitHubMilestone>(
@@ -687,7 +843,23 @@ export async function runRestore(
           milestoneMap.set(ms.number, created.number);
           stats.milestonesRestored += 1;
         }
-        log(`Restored ${stats.milestonesRestored} milestones.`);
+
+        if (syncExisting && !createdRepo) {
+          const backedTitles = new Set(backedMilestones.map((m) => m.title));
+          for (const existing of currentMilestones) {
+            throwIfAborted(signal);
+            if (!backedTitles.has(existing.title)) {
+              await client.deleteRequest(
+                `/repos/${parsedTarget.owner}/${parsedTarget.repo}/milestones/${existing.number}`
+              );
+              stats.milestonesRemoved += 1;
+            }
+          }
+        }
+
+        log(
+          `Restored ${stats.milestonesRestored} milestones${stats.milestonesUpdated > 0 ? `, updated ${stats.milestonesUpdated}` : ''}${stats.milestonesRemoved > 0 ? `, removed ${stats.milestonesRemoved}` : ''}.`
+        );
       } catch (err) {
         if ((err as Error).name === 'AbortError') throw err;
         const msg = `Milestone restoration warning: ${(err as Error).message}`;
@@ -726,36 +898,80 @@ export async function runRestore(
       }
     }
 
-    // Auto-resume: skip issues/PRs already restored onto an existing target repo,
-    // and close any previously created issue that was left open before interruption.
+    // Auto-resume & sync: skip unchanged issues/PRs already restored onto an existing target repo,
+    // update edited items and mark/close removed items when syncExisting is enabled.
     let activeIssues = allIssues;
     let activePrs = allPrs;
     let skippedIssuesCount = 0;
     let skippedPrsCount = 0;
     const issuesToCloseOnResume: Array<{ targetNum: number; stateReason?: 'completed' | 'not_planned' | 'reopened' }> = [];
+    const issuesToUpdateOnSync: Array<{
+      targetNum: number;
+      origNum: number;
+      payload: Record<string, unknown>;
+    }> = [];
+    const issuesToRemoveOnSync: Array<{ targetNum: number; origNum: number; existing: GitHubIssue }> = [];
+    const prsToUpdateOnSync: Array<{
+      targetNum: number;
+      origNum: number;
+      payload: Record<string, unknown>;
+    }> = [];
+    const prsToRemoveOnSync: Array<{ targetNum: number; origNum: number; existing: GitHubIssue }> = [];
 
-    if (!createdRepo && (allIssues.length > 0 || allPrs.length > 0)) {
+    if (
+      !createdRepo &&
+      (allIssues.length > 0 ||
+        allPrs.length > 0 ||
+        (syncExisting && (options.restoreIssues || options.restorePullRequests)))
+    ) {
       try {
         const existingItems = await client.getPaginated<GitHubIssue>(
           `/repos/${parsedTarget.owner}/${parsedTarget.repo}/issues?state=all`
         );
-        const alreadyRestoredMap = new Map<number, { number: number; state: string }>();
+        const alreadyRestoredMap = new Map<number, { kind: 'issue' | 'pr'; existing: GitHubIssue }>();
         for (const existing of existingItems) {
-          const match = existing.body?.match(/Originally (?:Issue|Pull Request) \*\*#(\d+)\*\*/i);
+          const match = existing.body?.match(/Originally (Issue|Pull Request) \*\*#(\d+)\*\*/i);
           if (match) {
-            const origNum = Number.parseInt(match[1], 10);
+            const origNum = Number.parseInt(match[2], 10);
+            const kind: 'issue' | 'pr' = match[1].toLowerCase() === 'issue' ? 'issue' : 'pr';
             if (!Number.isNaN(origNum) && !alreadyRestoredMap.has(origNum)) {
-              alreadyRestoredMap.set(origNum, { number: existing.number, state: existing.state });
+              alreadyRestoredMap.set(origNum, { kind, existing });
             }
           }
         }
         if (alreadyRestoredMap.size > 0) {
-          if (allIssues.length > 0) {
+          if (options.restoreIssues) {
+            const backedIssueNums = new Set(allIssues.map((r) => r.issue.number));
             activeIssues = allIssues.filter((record) => {
-              const existing = alreadyRestoredMap.get(record.issue.number);
-              if (existing !== undefined) {
+              const found = alreadyRestoredMap.get(record.issue.number);
+              if (found !== undefined) {
+                const { existing } = found;
                 numberMap[record.issue.number] = existing.number;
-                if (record.issue.state === 'closed' && existing.state === 'open') {
+                if (syncExisting) {
+                  const exp = buildIssueSyncExpected(record, milestoneMap, inlineComments);
+                  const existingLabels = getLabelNames(existing.labels);
+                  const existingMilestone = existing.milestone?.number ?? null;
+                  const changed =
+                    existing.title !== exp.title ||
+                    normalizeBodyForCompare(existing.body) !== normalizeBodyForCompare(exp.body) ||
+                    !sameLabelSet(existingLabels, exp.labels) ||
+                    existingMilestone !== exp.milestone ||
+                    existing.state !== exp.state;
+                  if (changed) {
+                    issuesToUpdateOnSync.push({
+                      targetNum: existing.number,
+                      origNum: record.issue.number,
+                      payload: {
+                        title: exp.title,
+                        body: exp.body,
+                        labels: exp.labels,
+                        milestone: exp.milestone,
+                        state: exp.state,
+                        ...(exp.state === 'closed' && exp.stateReason ? { state_reason: exp.stateReason } : {}),
+                      },
+                    });
+                  }
+                } else if (record.issue.state === 'closed' && existing.state === 'open') {
                   issuesToCloseOnResume.push({
                     targetNum: existing.number,
                     stateReason: validStateReason(record.issue.state_reason),
@@ -765,27 +981,89 @@ export async function runRestore(
               }
               return true;
             });
+
+            if (syncExisting) {
+              for (const [origNum, entry] of alreadyRestoredMap.entries()) {
+                if (entry.kind === 'issue' && !backedIssueNums.has(origNum)) {
+                  const alreadyMarked =
+                    entry.existing.state === 'closed' && entry.existing.title.startsWith(REMOVED_TITLE_PREFIX);
+                  if (!alreadyMarked) {
+                    issuesToRemoveOnSync.push({ targetNum: entry.existing.number, origNum, existing: entry.existing });
+                  }
+                }
+              }
+            }
+
             skippedIssuesCount = allIssues.length - activeIssues.length;
-            if (skippedIssuesCount > 0) {
+            if (skippedIssuesCount > 0 || issuesToRemoveOnSync.length > 0) {
+              const details: string[] = [`${activeIssues.length.toLocaleString('en-US')} new`];
+              if (issuesToUpdateOnSync.length > 0) details.push(`${issuesToUpdateOnSync.length} to update`);
+              if (issuesToRemoveOnSync.length > 0) details.push(`${issuesToRemoveOnSync.length} removed`);
+              if (issuesToCloseOnResume.length > 0) details.push(`closing ${issuesToCloseOnResume.length} left open`);
               log(
-                `Resuming issues: skipped ${skippedIssuesCount.toLocaleString('en-US')}/${allIssues.length.toLocaleString('en-US')} already-restored issues (${activeIssues.length.toLocaleString('en-US')} remaining${issuesToCloseOnResume.length > 0 ? `, closing ${issuesToCloseOnResume.length} left open` : ''}).`
+                `Resuming issues: matched ${skippedIssuesCount.toLocaleString('en-US')}/${allIssues.length.toLocaleString('en-US')} existing (${details.join(', ')}).`
               );
             }
           }
 
-          if (allPrs.length > 0) {
+          if (options.restorePullRequests) {
+            const backedPrNums = new Set(allPrs.map((r) => r.pullRequest.number));
             activePrs = allPrs.filter((record) => {
-              const existing = alreadyRestoredMap.get(record.pullRequest.number);
-              if (existing !== undefined) {
+              const found = alreadyRestoredMap.get(record.pullRequest.number);
+              if (found !== undefined) {
+                const { existing } = found;
                 numberMap[record.pullRequest.number] = existing.number;
+                if (syncExisting) {
+                  const isNativePr = Boolean(existing.pull_request);
+                  const exp = buildPrSyncExpected(record, milestoneMap, inlineComments, isNativePr);
+                  const existingLabels = getLabelNames(existing.labels);
+                  const existingMilestone = existing.milestone?.number ?? null;
+                  const canUpdateState = !isNativePr || existing.state === 'open';
+                  const stateChanged = canUpdateState && existing.state !== exp.state;
+                  const changed =
+                    existing.title !== exp.title ||
+                    normalizeBodyForCompare(existing.body) !== normalizeBodyForCompare(exp.body) ||
+                    !sameLabelSet(existingLabels, exp.labels) ||
+                    existingMilestone !== exp.milestone ||
+                    stateChanged;
+                  if (changed) {
+                    prsToUpdateOnSync.push({
+                      targetNum: existing.number,
+                      origNum: record.pullRequest.number,
+                      payload: {
+                        title: exp.title,
+                        body: exp.body,
+                        labels: exp.labels,
+                        milestone: exp.milestone,
+                        ...(stateChanged ? { state: exp.state } : {}),
+                      },
+                    });
+                  }
+                }
                 return false;
               }
               return true;
             });
+
+            if (syncExisting) {
+              for (const [origNum, entry] of alreadyRestoredMap.entries()) {
+                if (entry.kind === 'pr' && !backedPrNums.has(origNum)) {
+                  const alreadyMarked =
+                    entry.existing.state === 'closed' && entry.existing.title.startsWith(REMOVED_TITLE_PREFIX);
+                  if (!alreadyMarked) {
+                    prsToRemoveOnSync.push({ targetNum: entry.existing.number, origNum, existing: entry.existing });
+                  }
+                }
+              }
+            }
+
             skippedPrsCount = allPrs.length - activePrs.length;
-            if (skippedPrsCount > 0) {
+            if (skippedPrsCount > 0 || prsToRemoveOnSync.length > 0) {
+              const details: string[] = [`${activePrs.length.toLocaleString('en-US')} new`];
+              if (prsToUpdateOnSync.length > 0) details.push(`${prsToUpdateOnSync.length} to update`);
+              if (prsToRemoveOnSync.length > 0) details.push(`${prsToRemoveOnSync.length} removed`);
               log(
-                `Resuming pull requests: skipped ${skippedPrsCount.toLocaleString('en-US')}/${allPrs.length.toLocaleString('en-US')} already-restored PRs (${activePrs.length.toLocaleString('en-US')} remaining).`
+                `Resuming pull requests: matched ${skippedPrsCount.toLocaleString('en-US')}/${allPrs.length.toLocaleString('en-US')} existing (${details.join(', ')}).`
               );
             }
           }
@@ -871,7 +1149,10 @@ export async function runRestore(
     };
 
     // Stage 6: Issues
-    if ((options.restoreIssues && allIssues.length > 0) || issuesToCloseOnResume.length > 0) {
+    if (
+      (options.restoreIssues && (allIssues.length > 0 || issuesToRemoveOnSync.length > 0)) ||
+      issuesToCloseOnResume.length > 0
+    ) {
       throwIfAborted(signal);
       const issueFollowUpPool = new AsyncWorkerPool(concurrency, signal);
       for (const item of issuesToCloseOnResume) {
@@ -883,7 +1164,45 @@ export async function runRestore(
         });
       }
 
-      if (activeIssues.length === 0 && issuesToCloseOnResume.length === 0) {
+      if (issuesToUpdateOnSync.length > 0 || issuesToRemoveOnSync.length > 0) {
+        progress({
+          stage: 'issues',
+          message: `Syncing ${issuesToUpdateOnSync.length} updated & ${issuesToRemoveOnSync.length} removed issues...`,
+          percent: 45,
+        });
+        await runWithConcurrency(issuesToUpdateOnSync, concurrency, signal, async (upd) => {
+          await client.patchJson(
+            `/repos/${parsedTarget.owner}/${parsedTarget.repo}/issues/${upd.targetNum}`,
+            upd.payload
+          );
+          stats.issuesUpdated += 1;
+        });
+        await runWithConcurrency(issuesToRemoveOnSync, concurrency, signal, async (rem) => {
+          const newTitle = normalizeTitle(
+            rem.existing.title.startsWith(REMOVED_TITLE_PREFIX)
+              ? rem.existing.title
+              : `${REMOVED_TITLE_PREFIX}${rem.existing.title}`,
+            `${REMOVED_TITLE_PREFIX}Issue #${rem.origNum}`
+          );
+          const oldBody = rem.existing.body ?? '';
+          const newBody = oldBody.startsWith(REMOVED_BODY_NOTICE) ? oldBody : `${REMOVED_BODY_NOTICE}${oldBody}`;
+          await client.patchJson(`/repos/${parsedTarget.owner}/${parsedTarget.repo}/issues/${rem.targetNum}`, {
+            title: newTitle,
+            body: newBody,
+            state: 'closed',
+            state_reason: 'not_planned',
+          });
+          stats.issuesRemoved += 1;
+        });
+        log(`Synced issues: updated ${stats.issuesUpdated}, marked removed ${stats.issuesRemoved}.`);
+      }
+
+      if (
+        activeIssues.length === 0 &&
+        issuesToCloseOnResume.length === 0 &&
+        issuesToUpdateOnSync.length === 0 &&
+        issuesToRemoveOnSync.length === 0
+      ) {
         progress({
           stage: 'issues',
           message: `All ${allIssues.length.toLocaleString('en-US')} issues already restored — skipping...`,
@@ -891,6 +1210,10 @@ export async function runRestore(
           total: allIssues.length,
           percent: 66,
         });
+      } else if (activeIssues.length === 0) {
+        if (issuesToCloseOnResume.length > 0) {
+          await issueFollowUpPool.drain();
+        }
       } else if (preserveNumberOrder) {
         for (let idx = 0; idx < activeIssues.length; idx++) {
           throwIfAborted(signal);
@@ -1143,9 +1466,41 @@ export async function runRestore(
       }
     };
 
-    if (options.restorePullRequests && allPrs.length > 0) {
+    if (options.restorePullRequests && (allPrs.length > 0 || prsToRemoveOnSync.length > 0)) {
       throwIfAborted(signal);
-      if (activePrs.length === 0) {
+      if (prsToUpdateOnSync.length > 0 || prsToRemoveOnSync.length > 0) {
+        progress({
+          stage: 'pull-requests',
+          message: `Syncing ${prsToUpdateOnSync.length} updated & ${prsToRemoveOnSync.length} removed PRs...`,
+          percent: 67,
+        });
+        await runWithConcurrency(prsToUpdateOnSync, concurrency, signal, async (upd) => {
+          await client.patchJson(
+            `/repos/${parsedTarget.owner}/${parsedTarget.repo}/issues/${upd.targetNum}`,
+            upd.payload
+          );
+          stats.pullRequestsUpdated += 1;
+        });
+        await runWithConcurrency(prsToRemoveOnSync, concurrency, signal, async (rem) => {
+          const newTitle = normalizeTitle(
+            rem.existing.title.startsWith(REMOVED_TITLE_PREFIX)
+              ? rem.existing.title
+              : `${REMOVED_TITLE_PREFIX}${rem.existing.title}`,
+            `${REMOVED_TITLE_PREFIX}PR #${rem.origNum}`
+          );
+          const oldBody = rem.existing.body ?? '';
+          const newBody = oldBody.startsWith(REMOVED_BODY_NOTICE) ? oldBody : `${REMOVED_BODY_NOTICE}${oldBody}`;
+          await client.patchJson(`/repos/${parsedTarget.owner}/${parsedTarget.repo}/issues/${rem.targetNum}`, {
+            title: newTitle,
+            body: newBody,
+            state: 'closed',
+          });
+          stats.pullRequestsRemoved += 1;
+        });
+        log(`Synced pull requests: updated ${stats.pullRequestsUpdated}, marked removed ${stats.pullRequestsRemoved}.`);
+      }
+
+      if (activePrs.length === 0 && prsToUpdateOnSync.length === 0 && prsToRemoveOnSync.length === 0) {
         progress({
           stage: 'pull-requests',
           message: `All ${allPrs.length.toLocaleString('en-US')} pull requests already restored — skipping...`,
@@ -1153,7 +1508,7 @@ export async function runRestore(
           total: allPrs.length,
           percent: 88,
         });
-      } else {
+      } else if (activePrs.length > 0) {
         const refSpecToTempBranch = new Map<string, string>();
         const allPrRefSpecs: string[] = [];
 
@@ -1333,20 +1688,20 @@ export async function runRestore(
     // 8. Releases & binary assets
     if (options.restoreReleases) {
       const releasesPath = path.join(backupDir, 'releases', 'releases.json');
-      const releases = await readJsonOptional<GitHubRelease[]>(releasesPath);
-      if (releases && releases.length > 0) {
+      const releases = (await readJsonOptional<GitHubRelease[]>(releasesPath)) ?? [];
+      if (releases.length > 0 || (syncExisting && !createdRepo)) {
         throwIfAborted(signal);
         progress({ stage: 'releases', message: `Restoring ${releases.length} releases...`, percent: 94 });
         const ordered = [...releases].sort((a, b) => a.created_at.localeCompare(b.created_at));
 
-        const existingReleaseTags = new Set<string>();
+        const existingReleasesByTag = new Map<string, GitHubRelease & { upload_url?: string }>();
         if (!createdRepo) {
           try {
-            const existingReleases = await client.getPaginated<GitHubRelease>(
+            const existingReleases = await client.getPaginated<GitHubRelease & { upload_url?: string }>(
               `/repos/${parsedTarget.owner}/${parsedTarget.repo}/releases`
             );
             for (const er of existingReleases) {
-              if (er.tag_name) existingReleaseTags.add(er.tag_name);
+              if (er.tag_name) existingReleasesByTag.set(er.tag_name, er);
             }
           } catch (err) {
             if ((err as Error).name === 'AbortError') throw err;
@@ -1355,8 +1710,58 @@ export async function runRestore(
 
         for (const rel of ordered) {
           throwIfAborted(signal);
-          if (existingReleaseTags.has(rel.tag_name)) {
-            log(`Skipping existing release "${rel.tag_name}".`);
+          const existingRel = existingReleasesByTag.get(rel.tag_name);
+          if (existingRel) {
+            if (!syncExisting) {
+              log(`Skipping existing release "${rel.tag_name}".`);
+              continue;
+            }
+            try {
+              const targetName = rel.name ?? rel.tag_name;
+              const sameMeta =
+                (existingRel.name ?? existingRel.tag_name) === targetName &&
+                normalizeBodyForCompare(existingRel.body) === normalizeBodyForCompare(rel.body) &&
+                Boolean(existingRel.draft) === Boolean(rel.draft) &&
+                Boolean(existingRel.prerelease) === Boolean(rel.prerelease);
+              if (!sameMeta) {
+                await client.patchJson(`/repos/${parsedTarget.owner}/${parsedTarget.repo}/releases/${existingRel.id}`, {
+                  tag_name: rel.tag_name,
+                  target_commitish: rel.target_commitish,
+                  name: targetName,
+                  body: rel.body ?? '',
+                  draft: Boolean(rel.draft),
+                  prerelease: Boolean(rel.prerelease),
+                });
+                stats.releasesUpdated += 1;
+              }
+
+              const existingAssets = existingRel.assets ?? [];
+              const existingAssetByName = new Map(existingAssets.map((a) => [a.name, a]));
+              const backedAssetNames = new Set((rel.assets ?? []).map((a) => a.name));
+
+              for (const oldAsset of existingAssets) {
+                if (!backedAssetNames.has(oldAsset.name)) {
+                  await client.deleteRequest(
+                    `/repos/${parsedTarget.owner}/${parsedTarget.repo}/releases/assets/${oldAsset.id}`
+                  );
+                }
+              }
+
+              if (existingRel.upload_url) {
+                for (const asset of rel.assets ?? []) {
+                  if (!asset.localPath || existingAssetByName.has(asset.name)) continue;
+                  const assetFile = path.join(backupDir, 'releases', asset.localPath);
+                  if (!(await fileExists(assetFile))) continue;
+                  await client.uploadBinary(existingRel.upload_url, assetFile, asset.name, asset.content_type);
+                  stats.releaseAssetsUploaded += 1;
+                }
+              }
+            } catch (err) {
+              if ((err as Error).name === 'AbortError') throw err;
+              const msg = `Release "${rel.tag_name}" sync warning: ${(err as Error).message}`;
+              warnings.push(msg);
+              log(`Warning: ${msg}`);
+            }
             continue;
           }
           try {
@@ -1394,6 +1799,26 @@ export async function runRestore(
             const msg = `Release "${rel.tag_name}" skipped: ${(err as Error).message}`;
             warnings.push(msg);
             log(`Warning: ${msg}`);
+          }
+        }
+
+        if (syncExisting && !createdRepo) {
+          const backedTags = new Set(releases.map((r) => r.tag_name));
+          for (const [tag, existingRel] of existingReleasesByTag.entries()) {
+            throwIfAborted(signal);
+            if (!backedTags.has(tag)) {
+              try {
+                await client.deleteRequest(
+                  `/repos/${parsedTarget.owner}/${parsedTarget.repo}/releases/${existingRel.id}`
+                );
+                stats.releasesRemoved += 1;
+              } catch (err) {
+                if ((err as Error).name === 'AbortError') throw err;
+                const msg = `Could not delete obsolete release "${tag}": ${(err as Error).message}`;
+                warnings.push(msg);
+                log(`Warning: ${msg}`);
+              }
+            }
           }
         }
       }

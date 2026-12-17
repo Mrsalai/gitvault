@@ -285,7 +285,7 @@ export async function pushRefSpec(
   bareDir: string,
   targetUrl: string,
   refSpecs: string | string[],
-  opts: GitRunOptions & { force?: boolean } = {}
+  opts: GitRunOptions & { force?: boolean; prune?: boolean } = {}
 ): Promise<void> {
   const specs = Array.isArray(refSpecs) ? refSpecs : [refSpecs];
   if (specs.length === 0) return;
@@ -293,6 +293,9 @@ export async function pushRefSpec(
   const args = ['-C', bareDir, 'push'];
   if (opts.force) {
     args.push('--force');
+  }
+  if (opts.prune) {
+    args.push('--prune');
   }
   args.push(targetUrl, ...specs);
 
@@ -313,7 +316,7 @@ export async function pushRefSpec(
 export async function pushBranchesAndTags(
   bareDir: string,
   targetUrl: string,
-  opts: GitRunOptions & { force?: boolean } = {}
+  opts: GitRunOptions & { force?: boolean; prune?: boolean } = {}
 ): Promise<{ branchesPushed: number; tagsPushed: number }> {
   const branches = await listRefsInBareRepo(bareDir, 'refs/heads', opts.signal);
   const tags = await listRefsInBareRepo(bareDir, 'refs/tags', opts.signal);

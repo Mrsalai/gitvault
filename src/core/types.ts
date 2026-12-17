@@ -411,6 +411,7 @@ export interface RestoreOptions {
   concurrency?: number;
   inlineComments?: boolean;
   preserveNumberOrder?: boolean;
+  syncExisting?: boolean;
   writeDelayMs?: number;
   apiBaseUrl?: string;
   gitBaseUrl?: string;
@@ -451,13 +452,22 @@ export interface RestoreReport {
     branchesPushed: number;
     tagsPushed: number;
     labelsRestored: number;
+    labelsRemoved?: number;
     milestonesRestored: number;
+    milestonesUpdated?: number;
+    milestonesRemoved?: number;
     issuesRestored: number;
+    issuesUpdated?: number;
+    issuesRemoved?: number;
     issueCommentsRestored: number;
     pullRequestsRestored: number;
+    pullRequestsUpdated?: number;
+    pullRequestsRemoved?: number;
     pullRequestsFallbackAsIssues: number;
     prCommentsRestored: number;
     releasesRestored: number;
+    releasesUpdated?: number;
+    releasesRemoved?: number;
     releaseAssetsUploaded: number;
     tempBranchesCleaned: number;
   };
@@ -480,5 +490,7 @@ export interface SecondaryRateLimitSnapshot {
 export interface SecondaryRateHistory {
   postTimestamps: number[];
   mutationTimestamps: number[];
+  hourWindowStart?: number | null;
+  postsInHourWindow?: number;
   hourlyBlockedUntil?: number | null;
 }

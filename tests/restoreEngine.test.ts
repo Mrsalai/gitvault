@@ -25,10 +25,13 @@ describe('runRestore integration', () => {
   let featureSha: string;
 
   const createdTimeline: string[] = [];
-  const createdIssues: Array<{ number: number; title: string; state: string; body: string; comments: string[] }> = [];
+  const createdIssues: Array<{ number: number; title: string; state: string; body: string; labels?: string[]; comments: string[] }> = [];
   const createdPrs: Array<{ number: number; title: string; base: string; head: string; body: string; merged: boolean; comments: string[] }> = [];
   const uploadedAssets: string[] = [];
-  const releasesStore: Array<{ id: number; tag_name: string }> = [];
+  const releasesStore: Array<{ id: number; tag_name: string; name?: string; body?: string; draft?: boolean; prerelease?: boolean; assets?: Array<{ id: number; name: string }> }> = [];
+  const deletedLabels: string[] = [];
+  const deletedMilestones: number[] = [];
+  const deletedReleases: number[] = [];
   let repoTopics: string[] = [];
   let defaultBranchSet = '';
   let triggerRateLimitOnce = false;
@@ -248,7 +251,7 @@ describe('runRestore integration', () => {
     let repoExists = false;
     let nextNumber = 1;
     const labelsStore: Array<{ name: string; color: string; description?: string }> = [];
-    const milestonesStore: Array<{ number: number; title: string }> = [];
+    const milestonesStore: Array<{ number: number; title: string; state?: string; description?: string }> = [];
 
     apiServer = http.createServer((req, res) => {
       const url = new URL(req.url ?? '/', 'http://127.0.0.1');
@@ -343,8 +346,25 @@ describe('runRestore integration', () => {
 
         if (req.method === 'PATCH' && url.pathname.startsWith('/repos/restored-org/demo-restored/labels/')) {
           labelPatchCount += 1;
+          const oldName = decodeURIComponent(url.pathname.split('/').pop() ?? '');
+          const lbl = labelsStore.find((l) => l.name.toLowerCase() === oldName.toLowerCase());
+          if (lbl) {
+            if (typeof jsonBody.name === 'string') lbl.name = jsonBody.name;
+            if (typeof jsonBody.color === 'string') lbl.color = jsonBody.color;
+            if (typeof jsonBody.description === 'string') lbl.description = jsonBody.description;
+          }
           res.writeHead(200, { 'content-type': 'application/json' });
           res.end(JSON.stringify(jsonBody));
+          return;
+        }
+
+        if (req.method === 'DELETE' && url.pathname.startsWith('/repos/restored-org/demo-restored/labels/')) {
+          const delName = decodeURIComponent(url.pathname.split('/').pop() ?? '');
+          const idx = labelsStore.findIndex((l) => l.name.toLowerCase() === delName.toLowerCase());
+          if (idx >= 0) labelsStore.splice(idx, 1);
+          deletedLabels.push(delName);
+          res.writeHead(204);
+          res.end();
           return;
         }
 
@@ -356,10 +376,38 @@ describe('runRestore integration', () => {
           }
           if (req.method === 'POST') {
             const num = milestonesStore.length + 1;
-            const ms = { number: num, title: String(jsonBody.title) };
+            const ms = {
+              number: num,
+              title: String(jsonBody.title),
+              state: typeof jsonBody.state === 'string' ? jsonBody.state : 'open',
+              description: typeof jsonBody.description === 'string' ? jsonBody.description : undefined,
+            };
             milestonesStore.push(ms);
             res.writeHead(201, { 'content-type': 'application/json' });
             res.end(JSON.stringify(ms));
+            return;
+          }
+        }
+
+        const msMatch = url.pathname.match(/^\/repos\/restored-org\/demo-restored\/milestones\/(\d+)$/);
+        if (msMatch) {
+          const num = Number(msMatch[1]);
+          if (req.method === 'PATCH') {
+            const ms = milestonesStore.find((m) => m.number === num);
+            if (ms) {
+              if (typeof jsonBody.state === 'string') ms.state = jsonBody.state;
+              if (typeof jsonBody.description === 'string') ms.description = jsonBody.description;
+            }
+            res.writeHead(200, { 'content-type': 'application/json' });
+            res.end(JSON.stringify(ms ?? { number: num }));
+            return;
+          }
+          if (req.method === 'DELETE') {
+            const idx = milestonesStore.findIndex((m) => m.number === num);
+            if (idx >= 0) milestonesStore.splice(idx, 1);
+            deletedMilestones.push(num);
+            res.writeHead(204);
+            res.end();
             return;
           }
         }
@@ -406,8 +454,16 @@ describe('runRestore integration', () => {
         if (req.method === 'PATCH' && issuePatchMatch) {
           const num = Number(issuePatchMatch[1]);
           const found = createdIssues.find((i) => i.number === num);
-          if (found && typeof jsonBody.state === 'string') {
-            found.state = jsonBody.state;
+          if (found) {
+            if (typeof jsonBody.state === 'string') found.state = jsonBody.state;
+            if (typeof jsonBody.title === 'string') found.title = jsonBody.title;
+            if (typeof jsonBody.body === 'string') found.body = jsonBody.body;
+            if (Array.isArray(jsonBody.labels)) found.labels = jsonBody.labels as string[];
+          }
+          const foundPr = createdPrs.find((p) => p.number === num);
+          if (foundPr) {
+            if (typeof jsonBody.title === 'string') foundPr.title = jsonBody.title;
+            if (typeof jsonBody.body === 'string') foundPr.body = jsonBody.body;
           }
           res.writeHead(200, { 'content-type': 'application/json' });
           res.end(JSON.stringify({ number: num, state: jsonBody.state ?? 'open' }));
@@ -472,12 +528,48 @@ describe('runRestore integration', () => {
           const relObj = {
             id: 500 + releasePostCount,
             tag_name: String(jsonBody.tag_name),
+            name: typeof jsonBody.name === 'string' ? jsonBody.name : String(jsonBody.tag_name),
+            body: typeof jsonBody.body === 'string' ? jsonBody.body : '',
+            draft: Boolean(jsonBody.draft),
+            prerelease: Boolean(jsonBody.prerelease),
+            assets: [{ id: 900, name: 'demo.bin' }],
             upload_url: `${apiBaseUrl}/upload-release/500{?name,label}`,
           };
-          releasesStore.push({ id: relObj.id, tag_name: relObj.tag_name });
+          releasesStore.push({
+            id: relObj.id,
+            tag_name: relObj.tag_name,
+            name: relObj.name,
+            body: relObj.body,
+            draft: relObj.draft,
+            prerelease: relObj.prerelease,
+            assets: relObj.assets,
+          });
           res.writeHead(201, { 'content-type': 'application/json' });
           res.end(JSON.stringify(relObj));
           return;
+        }
+
+        const relMatch = url.pathname.match(/^\/repos\/restored-org\/demo-restored\/releases\/(\d+)$/);
+        if (relMatch) {
+          const id = Number(relMatch[1]);
+          if (req.method === 'PATCH') {
+            const rel = releasesStore.find((r) => r.id === id);
+            if (rel) {
+              if (typeof jsonBody.name === 'string') rel.name = jsonBody.name;
+              if (typeof jsonBody.body === 'string') rel.body = jsonBody.body;
+            }
+            res.writeHead(200, { 'content-type': 'application/json' });
+            res.end(JSON.stringify(rel ?? { id }));
+            return;
+          }
+          if (req.method === 'DELETE') {
+            const idx = releasesStore.findIndex((r) => r.id === id);
+            if (idx >= 0) releasesStore.splice(idx, 1);
+            deletedReleases.push(id);
+            res.writeHead(204);
+            res.end();
+            return;
+          }
         }
 
         if (req.method === 'POST' && url.pathname === '/upload-release/500') {
@@ -713,5 +805,141 @@ describe('runRestore integration', () => {
       assert.doesNotMatch(we.message, /rate limit/i, 'Progress message must remain visible while waiting');
     }
     assert.equal(lastPrProgress.waitMessage, null);
+  });
+
+  it('syncs updated files/branches, labels, milestones, issues, PRs, and releases and removes deleted items when syncExisting is true', async () => {
+    // 1. Update backup git mirror: remove feature/login branch and add a new commit on main
+    await execFileAsync('git', ['branch', '-D', 'feature/login'], { cwd: path.join(backupDir, 'repo.git') });
+
+    // 2. Replace labels.json (remove "bug", add "enhancement")
+    await writeJson(path.join(backupDir, 'metadata', 'labels.json'), [
+      { name: 'enhancement', color: 'a2eeef', description: 'New feature' },
+    ]);
+
+    // 3. Update milestone v1.0 description
+    await writeJson(path.join(backupDir, 'metadata', 'milestones.json'), [
+      { number: 7, title: 'v1.0', state: 'closed', description: 'Updated milestone description' },
+    ]);
+
+    // 4. Edit Issue #1 (new title + extra comment), remove Issue #4 from backup
+    await writeJson(path.join(backupDir, 'issues', 'issue-0001.json'), {
+      issue: {
+        id: 1,
+        number: 1,
+        title: 'Crash on start (updated)',
+        state: 'closed',
+        state_reason: 'completed',
+        user: { login: 'alice' },
+        labels: [{ name: 'enhancement', color: 'a2eeef' }],
+        milestone: { number: 7, title: 'v1.0', state: 'closed' },
+        comments: 2,
+        created_at: '2026-01-01T00:00:00Z',
+        updated_at: '2026-01-05T00:00:00Z',
+        closed_at: '2026-01-01T01:00:00Z',
+        body: 'Updated stack trace details.',
+      },
+      comments: [
+        {
+          id: 11,
+          user: { login: 'bob' },
+          created_at: '2026-01-01T00:30:00Z',
+          updated_at: '2026-01-01T00:30:00Z',
+          body: 'Fixed in next PR.',
+        },
+        {
+          id: 12,
+          user: { login: 'carol' },
+          created_at: '2026-01-05T00:00:00Z',
+          updated_at: '2026-01-05T00:00:00Z',
+          body: 'Confirmed fixed in v1.1!',
+        },
+      ],
+    });
+    await fs.rm(path.join(backupDir, 'issues', 'issue-0004.json'));
+
+    // 5. Update PR #2 title
+    const pr2Path = path.join(backupDir, 'pull-requests', 'pr-0002.json');
+    const pr2 = JSON.parse(await fs.readFile(pr2Path, 'utf8')) as { pullRequest: { title: string } };
+    pr2.pullRequest.title = 'Add login feature (updated)';
+    await writeJson(pr2Path, pr2);
+
+    // 6. Seed an extra obsolete release on target and edit v1.0.0 body in backup
+    releasesStore.push({ id: 599, tag_name: 'v0.9.0-old', name: 'Old', body: 'Old', draft: false, prerelease: false, assets: [] });
+    await writeJson(path.join(backupDir, 'releases', 'releases.json'), [
+      {
+        id: 1,
+        tag_name: 'v1.0.0',
+        name: 'Release 1.0',
+        body: 'Updated release notes!',
+        draft: false,
+        prerelease: false,
+        created_at: '2026-01-01T00:00:00Z',
+        published_at: '2026-01-01T00:00:00Z',
+        assets: [
+          {
+            id: 99,
+            name: 'demo.bin',
+            content_type: 'application/octet-stream',
+            size: 14,
+            browser_download_url: 'https://example.com/demo.bin',
+            localPath: 'assets/v1.0.0/demo.bin',
+          },
+        ],
+      },
+    ]);
+
+    const report = await runRestore({
+      backupDir,
+      targetRepo: 'restored-org/demo-restored',
+      token: 'test-pat',
+      createIfMissing: false,
+      visibility: 'same',
+      restoreGit: true,
+      forcePush: true,
+      restoreRepoSettings: false,
+      restoreLabels: true,
+      restoreMilestones: true,
+      restoreIssues: true,
+      restorePullRequests: true,
+      restoreClosedPrsAsRealPrs: true,
+      restoreReleases: true,
+      restoreWiki: false,
+      concurrency: 4,
+      inlineComments: true,
+      preserveNumberOrder: true,
+      syncExisting: true,
+      writeDelayMs: 0,
+      apiBaseUrl,
+      gitBaseUrl: targetGitHost,
+    });
+
+    // Git pruned removed feature/login branch
+    const headRefs = await listRefsInBareRepo(targetBareRepo, 'refs/heads');
+    assert.deepEqual(headRefs.map((r) => r.ref), ['refs/heads/main']);
+
+    // Obsolete label removed, milestone updated
+    assert.equal(report.stats.labelsRemoved, 1);
+    assert.ok(deletedLabels.includes('bug'));
+    assert.equal(report.stats.milestonesUpdated, 1);
+
+    // Issue #1 updated, Issue #4 marked removed
+    assert.ok((report.stats.issuesUpdated ?? 0) >= 1);
+    assert.equal(report.stats.issuesRemoved, 1);
+    assert.equal(createdIssues[0].title, 'Crash on start (updated)');
+    assert.match(createdIssues[0].body, /Confirmed fixed in v1\.1!/);
+    const removedIssue4 = createdIssues.find((i) => i.body.includes('Originally Issue **#4**'));
+    assert.ok(removedIssue4);
+    assert.equal(removedIssue4.state, 'closed');
+    assert.match(removedIssue4.title, /^\[Removed from backup\] /);
+
+    // PR #2 updated
+    assert.equal(report.stats.pullRequestsUpdated, 1);
+    assert.equal(createdPrs[0].title, 'Add login feature (updated)');
+
+    // Release v1.0.0 updated & v0.9.0-old deleted
+    assert.equal(report.stats.releasesUpdated, 1);
+    assert.equal(report.stats.releasesRemoved, 1);
+    assert.ok(deletedReleases.includes(599));
+    assert.equal(releasesStore.find((r) => r.tag_name === 'v1.0.0')?.body, 'Updated release notes!');
   });
 });

@@ -87,6 +87,7 @@ const RESTORE_CHECKBOX_NAMES = [
   'restoreClosedPrsAsRealPrs',
   'restoreReleases',
   'restoreWiki',
+  'syncExisting',
   'inlineComments',
   'preserveNumberOrder',
 ];
@@ -244,7 +245,7 @@ function renderQuotaPill() {
       secTip += ` • Min slot frees ${new Date(sec.nextMinuteResetAt).toLocaleTimeString()}`;
     }
     if (sec.nextHourResetAt && (sec.postsLastHour > 0 || isHourlyPaused)) {
-      secTip += ` • Hr slot frees ${new Date(sec.nextHourResetAt).toLocaleTimeString()}`;
+      secTip += ` • Hour resets ${new Date(sec.nextHourResetAt).toLocaleTimeString()}`;
     }
     tips.push(secTip);
   }
@@ -1089,8 +1090,8 @@ function renderRestoreJobState(job) {
     liveStats.classList.remove('hidden');
     liveStats.innerHTML = `
       <div class="stat-mini"><span class="val">${r.stats.branchesPushed} / ${r.stats.tagsPushed}</span><span class="lbl">Branches / Tags</span></div>
-      <div class="stat-mini"><span class="val">${r.stats.issuesRestored}</span><span class="lbl">Issues Restored</span></div>
-      <div class="stat-mini"><span class="val">${r.stats.pullRequestsRestored} (+${r.stats.pullRequestsFallbackAsIssues} fallback)</span><span class="lbl">PRs Restored</span></div>
+      <div class="stat-mini"><span class="val">${r.stats.issuesRestored}${r.stats.issuesUpdated ? ` (+${r.stats.issuesUpdated} upd)` : ''}${r.stats.issuesRemoved ? ` (-${r.stats.issuesRemoved})` : ''}</span><span class="lbl">Issues</span></div>
+      <div class="stat-mini"><span class="val">${r.stats.pullRequestsRestored}${r.stats.pullRequestsFallbackAsIssues ? ` (+${r.stats.pullRequestsFallbackAsIssues} fb)` : ''}${r.stats.pullRequestsUpdated ? ` (+${r.stats.pullRequestsUpdated} upd)` : ''}${r.stats.pullRequestsRemoved ? ` (-${r.stats.pullRequestsRemoved})` : ''}</span><span class="lbl">Pull Requests</span></div>
     `;
     completedActions.classList.remove('hidden');
     document.getElementById('open-restored-repo-btn').href = r.targetHtmlUrl;
@@ -1386,6 +1387,7 @@ async function init() {
       restoreClosedPrsAsRealPrs: form.querySelector('[name="restoreClosedPrsAsRealPrs"]').checked,
       restoreReleases: form.querySelector('[name="restoreReleases"]').checked,
       restoreWiki: form.querySelector('[name="restoreWiki"]').checked,
+      syncExisting: form.querySelector('[name="syncExisting"]').checked,
       inlineComments: form.querySelector('[name="inlineComments"]').checked,
       preserveNumberOrder: form.querySelector('[name="preserveNumberOrder"]').checked,
       concurrency: Number(fd.get('concurrency') || 4),

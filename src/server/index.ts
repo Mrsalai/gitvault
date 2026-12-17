@@ -437,6 +437,7 @@ export function createApp(defaultOutputDir: string): {
         concurrency: rawConcurrency,
         inlineComments: body.inlineComments ?? true,
         preserveNumberOrder: body.preserveNumberOrder ?? true,
+        syncExisting: body.syncExisting ?? false,
         writeDelayMs: rawDelay,
       };
 

@@ -13,6 +13,8 @@ export class SecondaryRateTracker {
   private readonly configDir: string;
   private postTimestamps: number[] = [];
   private mutationTimestamps: number[] = [];
+  private hourWindowStartMs: number | null = null;
+  private postsInHourWindow = 0;
   private hourlyBlockedUntilMs: number | null = null;
   private lastFlushAtMs = 0;
 
@@ -22,29 +24,51 @@ export class SecondaryRateTracker {
 
   async init(): Promise<void> {
     const loaded = await loadSecondaryHistory(this.configDir);
+    const now = Date.now();
     this.postTimestamps = loaded.postTimestamps;
     this.mutationTimestamps = loaded.mutationTimestamps;
     this.hourlyBlockedUntilMs = loaded.hourlyBlockedUntil ?? null;
-    this.prune(Date.now());
+
+    if (typeof loaded.hourWindowStart === 'number' && typeof loaded.postsInHourWindow === 'number') {
+      this.hourWindowStartMs = loaded.hourWindowStart;
+      this.postsInHourWindow = loaded.postsInHourWindow;
+    } else if (loaded.postTimestamps.length > 0) {
+      // Backward compatibility for configs saved before fixed hourWindowStart was stored
+      const valid = loaded.postTimestamps.filter((ts) => ts > now - ONE_HOUR_MS && ts <= now);
+      if (valid.length > 0) {
+        this.hourWindowStartMs = Math.min(...valid);
+        this.postsInHourWindow = valid.length;
+      }
+    }
+
+    this.prune(now);
   }
 
   private prune(now: number): void {
-    const hourCutoff = now - ONE_HOUR_MS;
     const minCutoff = now - ONE_MINUTE_MS;
-    this.postTimestamps = this.postTimestamps.filter((ts) => ts > hourCutoff && ts <= now);
+    this.postTimestamps = this.postTimestamps.filter((ts) => ts > minCutoff && ts <= now);
     this.mutationTimestamps = this.mutationTimestamps.filter((ts) => ts > minCutoff && ts <= now);
+    if (this.hourWindowStartMs !== null && (now >= this.hourWindowStartMs + ONE_HOUR_MS || this.hourWindowStartMs > now)) {
+      this.hourWindowStartMs = null;
+      this.postsInHourWindow = 0;
+    }
     if (this.hourlyBlockedUntilMs !== null && this.hourlyBlockedUntilMs <= now) {
       this.hourlyBlockedUntilMs = null;
     }
   }
 
   record(method: string, now = Date.now()): SecondaryRateLimitSnapshot {
+    this.prune(now);
     const upper = method.toUpperCase();
     const isMutation = upper === 'POST' || upper === 'PATCH' || upper === 'PUT' || upper === 'DELETE';
     if (isMutation) {
       this.mutationTimestamps.push(now);
       if (upper === 'POST') {
         this.postTimestamps.push(now);
+        if (this.hourWindowStartMs === null) {
+          this.hourWindowStartMs = now;
+        }
+        this.postsInHourWindow += 1;
       }
     }
 
@@ -61,10 +85,10 @@ export class SecondaryRateTracker {
     if (this.hourlyBlockedUntilMs !== null && this.hourlyBlockedUntilMs > now) {
       return this.hourlyBlockedUntilMs;
     }
-    if (this.postTimestamps.length >= SECONDARY_POSTS_PER_HOUR_LIMIT) {
-      const rollingReset = Math.min(...this.postTimestamps) + ONE_HOUR_MS;
-      if (rollingReset > now) {
-        return rollingReset;
+    if (this.postsInHourWindow >= SECONDARY_POSTS_PER_HOUR_LIMIT && this.hourWindowStartMs !== null) {
+      const windowReset = this.hourWindowStartMs + ONE_HOUR_MS;
+      if (windowReset > now) {
+        return windowReset;
       }
     }
     return null;
@@ -81,10 +105,10 @@ export class SecondaryRateTracker {
       if (!explicit) {
         if (this.hourlyBlockedUntilMs !== null && this.hourlyBlockedUntilMs > now) {
           nextResetAt = Math.min(this.hourlyBlockedUntilMs, resetAtMs);
-        } else if (this.postTimestamps.length >= SECONDARY_POSTS_PER_HOUR_LIMIT) {
-          const rollingReset = Math.min(...this.postTimestamps) + ONE_HOUR_MS;
-          if (rollingReset > now) {
-            nextResetAt = Math.min(rollingReset, resetAtMs);
+        } else if (this.postsInHourWindow >= SECONDARY_POSTS_PER_HOUR_LIMIT && this.hourWindowStartMs !== null) {
+          const windowReset = this.hourWindowStartMs + ONE_HOUR_MS;
+          if (windowReset > now) {
+            nextResetAt = Math.min(windowReset, resetAtMs);
           }
         }
       }
@@ -96,9 +120,14 @@ export class SecondaryRateTracker {
   }
 
   clearHourlyExhausted(now = Date.now()): { snapshot: SecondaryRateLimitSnapshot; changed: boolean } {
+    this.prune(now);
     const hadBlock = this.hourlyBlockedUntilMs !== null;
     this.hourlyBlockedUntilMs = null;
     if (hadBlock) {
+      if (this.postsInHourWindow >= SECONDARY_POSTS_PER_HOUR_LIMIT) {
+        this.hourWindowStartMs = now;
+        this.postsInHourWindow = 1;
+      }
       this.lastFlushAtMs = now;
       void this.flush().catch(() => undefined);
     }
@@ -107,28 +136,26 @@ export class SecondaryRateTracker {
 
   getSnapshot(now = Date.now()): SecondaryRateLimitSnapshot {
     this.prune(now);
-    const minCutoff = now - ONE_MINUTE_MS;
-    const postsInLastMin = this.postTimestamps.filter((ts) => ts > minCutoff);
-
-    const oldestMinPost = postsInLastMin.length > 0 ? Math.min(...postsInLastMin) : null;
-    const oldestHourPost = this.postTimestamps.length > 0 ? Math.min(...this.postTimestamps) : null;
+    const oldestMinPost = this.postTimestamps.length > 0 ? Math.min(...this.postTimestamps) : null;
     const isHourlyBlocked = this.hourlyBlockedUntilMs !== null && this.hourlyBlockedUntilMs > now;
+    const hourResetAt =
+      isHourlyBlocked
+        ? this.hourlyBlockedUntilMs
+        : this.hourWindowStartMs !== null
+          ? this.hourWindowStartMs + ONE_HOUR_MS
+          : null;
 
     return {
-      postsLastMinute: postsInLastMin.length,
+      postsLastMinute: this.postTimestamps.length,
       postsPerMinuteLimit: SECONDARY_POSTS_PER_MINUTE_LIMIT,
       postsLastHour: isHourlyBlocked
-        ? Math.max(this.postTimestamps.length, SECONDARY_POSTS_PER_HOUR_LIMIT)
-        : this.postTimestamps.length,
+        ? Math.max(this.postsInHourWindow, SECONDARY_POSTS_PER_HOUR_LIMIT)
+        : this.postsInHourWindow,
       postsPerHourLimit: SECONDARY_POSTS_PER_HOUR_LIMIT,
       pointsLastMinute: this.mutationTimestamps.length * POINTS_PER_MUTATION,
       pointsPerMinuteLimit: SECONDARY_POINTS_PER_MINUTE_LIMIT,
       nextMinuteResetAt: oldestMinPost !== null ? oldestMinPost + ONE_MINUTE_MS : null,
-      nextHourResetAt: isHourlyBlocked
-        ? this.hourlyBlockedUntilMs
-        : oldestHourPost !== null
-          ? oldestHourPost + ONE_HOUR_MS
-          : null,
+      nextHourResetAt: hourResetAt,
       hourlyBlockedUntil: isHourlyBlocked ? this.hourlyBlockedUntilMs : null,
     };
   }
@@ -138,6 +165,8 @@ export class SecondaryRateTracker {
     const history: SecondaryRateHistory = {
       postTimestamps: [...this.postTimestamps],
       mutationTimestamps: [...this.mutationTimestamps],
+      ...(this.hourWindowStartMs !== null ? { hourWindowStart: this.hourWindowStartMs } : {}),
+      ...(this.postsInHourWindow > 0 ? { postsInHourWindow: this.postsInHourWindow } : {}),
       ...(this.hourlyBlockedUntilMs !== null ? { hourlyBlockedUntil: this.hourlyBlockedUntilMs } : {}),
     };
     await saveSecondaryHistory(this.configDir, history);

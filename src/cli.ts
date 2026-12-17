@@ -186,6 +186,7 @@ program
   .option('--concurrency <n>', 'Parallel worker count (1-10)', '4')
   .option('--no-inline-comments', 'Post each comment as a separate API request instead of inlining into the body')
   .option('--parallel-create', 'Create issues and PRs across parallel workers (does not preserve exact #number order)', false)
+  .option('--sync', 'Update changed items and prune/close removed branches, tags, labels, milestones, issues, PRs, and releases', false)
   .option('--delay-ms <ms>', 'Delay in ms between POST API calls', '750')
   .action(async (backupArg: string, targetRepo: string, opts: Record<string, unknown>) => {
     const abortController = new AbortController();
@@ -253,6 +254,7 @@ program
         concurrency: Number.isNaN(concurrency) ? 4 : concurrency,
         inlineComments: Boolean(opts.inlineComments),
         preserveNumberOrder: !Boolean(opts.parallelCreate),
+        syncExisting: Boolean(opts.sync),
         writeDelayMs: Number.isNaN(delayMs) ? 750 : delayMs,
       };
 

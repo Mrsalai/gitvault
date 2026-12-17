@@ -379,9 +379,9 @@ describe('Express API server', () => {
       const tracker = new SecondaryRateTracker(trackerDir);
       await tracker.init();
 
-      // Expired > 60m ago (should be pruned)
-      tracker.record('POST', now - 3_700_000);
-      // 2 minutes ago (counts toward hour, NOT minute)
+      // Previous hour window (> 60m before the new window started) should reset cleanly
+      tracker.record('POST', now - 3_800_000);
+      // 2 minutes ago (starts current fixed 1-hour window; outside 1-minute window)
       tracker.record('POST', now - 120_000);
       // 5 seconds ago: 1 POST + 1 PATCH
       tracker.record('POST', now - 5_000);
@@ -390,6 +390,13 @@ describe('Express API server', () => {
       assert.equal(snap.postsLastMinute, 1);
       assert.equal(snap.postsLastHour, 2);
       assert.equal(snap.pointsLastMinute, 10); // 1 POST + 1 PATCH = 2 * 5 = 10 pts
+      // Fixed 1-hour window: 30m later postsLastHour stays 2 (never creeps down) and resets to 0 once full hour passes
+      assert.equal(tracker.getSnapshot(now + 1_800_000).postsLastHour, 2);
+      assert.equal(tracker.getSnapshot(now + 3_500_000).postsLastHour, 0);
+      // Re-record current window after future-time probe mutated prune state
+      tracker.record('POST', now - 120_000);
+      tracker.record('POST', now - 5_000);
+      tracker.record('PATCH', now - 4_000);
       await tracker.flush();
 
       // Correct hourly counter to 500/500 when GitHub confirms hourly secondary limit
