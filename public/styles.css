@@ -14,6 +14,7 @@
   --purple: #8957e5;
   --purple-text: #a371f7;
   --warn: #d29922;
+  --warn-text: #e3b341;
   --mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono", monospace;
   --sans: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
 }
@@ -131,18 +132,11 @@ code, pre {
   color: var(--text);
 }
 
-.rate-pills {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  flex-wrap: wrap;
-}
-
 .rate-pill {
   display: inline-flex;
   align-items: center;
-  gap: 7px;
-  padding: 5px 11px;
+  gap: 9px;
+  padding: 6px 12px;
   border-radius: 999px;
   background: var(--bg);
   border: 1px solid var(--border);
@@ -151,13 +145,68 @@ code, pre {
   cursor: pointer;
 }
 
-.rate-pill.rate-pill-static {
-  cursor: default;
-}
-
-.rate-pill:not(.rate-pill-static):hover {
+.rate-pill:hover {
   border-color: var(--accent);
   color: var(--text);
+}
+
+.quota-groups {
+  display: inline-flex;
+  align-items: center;
+  gap: 9px;
+  flex-wrap: wrap;
+}
+
+.quota-item {
+  display: inline-flex;
+  align-items: baseline;
+  gap: 4px;
+  font-variant-numeric: tabular-nums;
+}
+
+.quota-lbl {
+  color: var(--muted);
+  font-size: 11px;
+}
+
+.quota-val {
+  color: var(--text);
+  font-weight: 600;
+}
+
+.quota-val.warn {
+  color: var(--warn-text);
+}
+
+.quota-val.danger {
+  color: var(--danger-text);
+}
+
+.quota-max {
+  color: var(--muted);
+  font-size: 11px;
+}
+
+.quota-sep {
+  width: 1px;
+  height: 13px;
+  background: var(--border);
+}
+
+.quota-pause-tag {
+  padding: 1px 7px;
+  border-radius: 999px;
+  background: rgba(218, 54, 51, 0.16);
+  border: 1px solid rgba(248, 81, 73, 0.4);
+  color: var(--danger-text);
+  font-size: 11px;
+  font-weight: 600;
+}
+
+.quota-refresh {
+  color: var(--muted);
+  font-size: 12px;
+  line-height: 1;
 }
 
 .rate-pill .dot {

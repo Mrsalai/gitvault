@@ -35,20 +35,22 @@
           </button>
         </nav>
 
-        <div class="rate-pills">
-          <div
-            class="rate-pill rate-pill-static"
-            id="secondary-limit-pill"
-            title="Estimated local GitHub secondary write limit (80 POSTs/min, 500 POSTs/hr, 900 pts/min)"
-          >
-            <span class="dot" id="secondary-limit-dot"></span>
-            <span id="secondary-limit-text">Writes: 0/80 min &bull; 0/500 hr</span>
-          </div>
-          <button type="button" class="rate-pill" id="rate-limit-pill" title="GitHub primary API rate limit — click to refresh">
-            <span class="dot"></span>
-            <span id="rate-limit-text">API: Ready</span>
-          </button>
-        </div>
+        <button
+          type="button"
+          class="rate-pill"
+          id="rate-limit-pill"
+          title="GitHub API & secondary write quotas remaining — click to refresh"
+        >
+          <span class="dot" id="rate-limit-dot"></span>
+          <span id="rate-limit-text" class="quota-groups">
+            <span class="quota-item"><span class="quota-lbl">API Left</span> <strong class="quota-val">Ready</strong></span>
+            <span class="quota-sep" aria-hidden="true"></span>
+            <span class="quota-item"><span class="quota-lbl">Writes/min</span> <strong class="quota-val">80</strong><span class="quota-max">/80</span></span>
+            <span class="quota-sep" aria-hidden="true"></span>
+            <span class="quota-item"><span class="quota-lbl">Writes/hr</span> <strong class="quota-val">500</strong><span class="quota-max">/500</span></span>
+          </span>
+          <span class="quota-refresh" aria-hidden="true">&#8635;</span>
+        </button>
       </div>
     </header>
 

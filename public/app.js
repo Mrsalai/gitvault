@@ -33,6 +33,8 @@ const state = {
   issuesQuery: '',
   pullsFilterState: 'all',
   pullsQuery: '',
+  rateLimit: null,
+  secondaryRateLimit: null,
 };
 
 function escapeHtml(str) {
@@ -177,47 +179,100 @@ function switchMainView(viewName) {
   }
 }
 
+function quotaSeverityClass(remaining, limit) {
+  if (!limit) return '';
+  const ratio = remaining / limit;
+  if (ratio <= 0.05) return 'danger';
+  if (ratio <= 0.25) return 'warn';
+  return '';
+}
+
+function renderQuotaPill() {
+  const pillEl = document.getElementById('rate-limit-pill');
+  const textEl = document.getElementById('rate-limit-text');
+  const dotEl = document.getElementById('rate-limit-dot');
+  if (!pillEl || !textEl || !dotEl) return;
+
+  const info = state.rateLimit;
+  const sec = state.secondaryRateLimit;
+  const segments = [];
+  const tips = [];
+  const remainingRatios = [];
+
+  if (info) {
+    const apiRem = Math.max(0, info.remaining);
+    const resetTime = info.reset ? new Date(info.reset * 1000).toLocaleTimeString() : '';
+    const apiCls = quotaSeverityClass(apiRem, info.limit);
+    segments.push(
+      `<span class="quota-item"><span class="quota-lbl">API Left</span> <strong class="quota-val ${apiCls}">${apiRem.toLocaleString('en-US')}</strong><span class="quota-max">/${info.limit.toLocaleString('en-US')}</span></span>`
+    );
+    tips.push(
+      `Primary API: ${apiRem.toLocaleString('en-US')}/${info.limit.toLocaleString('en-US')} left${resetTime ? ` (resets ${resetTime})` : ''}`
+    );
+    remainingRatios.push(apiRem / Math.max(1, info.limit));
+  } else {
+    segments.push(`<span class="quota-item"><span class="quota-lbl">API Left</span> <strong class="quota-val">Ready</strong></span>`);
+  }
+
+  let isHourlyPaused = false;
+  if (sec) {
+    isHourlyPaused = Boolean(sec.hourlyBlockedUntil && sec.hourlyBlockedUntil > Date.now());
+    const minRem = Math.max(0, sec.postsPerMinuteLimit - sec.postsLastMinute);
+    const hrRem = isHourlyPaused ? 0 : Math.max(0, sec.postsPerHourLimit - sec.postsLastHour);
+    const ptsRem = Math.max(0, sec.pointsPerMinuteLimit - sec.pointsLastMinute);
+    const minCls = quotaSeverityClass(minRem, sec.postsPerMinuteLimit);
+    const hrCls = isHourlyPaused ? 'danger' : quotaSeverityClass(hrRem, sec.postsPerHourLimit);
+
+    segments.push(
+      `<span class="quota-item"><span class="quota-lbl">Writes/min</span> <strong class="quota-val ${minCls}">${minRem}</strong><span class="quota-max">/${sec.postsPerMinuteLimit}</span></span>`,
+      `<span class="quota-item"><span class="quota-lbl">Writes/hr</span> <strong class="quota-val ${hrCls}">${hrRem}</strong><span class="quota-max">/${sec.postsPerHourLimit}</span></span>`
+    );
+
+    if (isHourlyPaused) {
+      const resumeTime = escapeHtml(new Date(sec.hourlyBlockedUntil).toLocaleTimeString());
+      segments.push(`<span class="quota-pause-tag">Paused &rarr; ${resumeTime}</span>`);
+    }
+
+    remainingRatios.push(
+      minRem / Math.max(1, sec.postsPerMinuteLimit),
+      hrRem / Math.max(1, sec.postsPerHourLimit),
+      ptsRem / Math.max(1, sec.pointsPerMinuteLimit)
+    );
+
+    let secTip = `Secondary writes left: ${minRem}/${sec.postsPerMinuteLimit} min, ${hrRem}/${sec.postsPerHourLimit} hr, ${ptsRem}/${sec.pointsPerMinuteLimit} pts/min`;
+    if (sec.nextMinuteResetAt && sec.postsLastMinute > 0) {
+      secTip += ` • Min slot frees ${new Date(sec.nextMinuteResetAt).toLocaleTimeString()}`;
+    }
+    if (sec.nextHourResetAt && (sec.postsLastHour > 0 || isHourlyPaused)) {
+      secTip += ` • Hr slot frees ${new Date(sec.nextHourResetAt).toLocaleTimeString()}`;
+    }
+    tips.push(secTip);
+  }
+
+  textEl.innerHTML = segments.join('<span class="quota-sep" aria-hidden="true"></span>');
+
+  const minRemainingRatio = remainingRatios.length ? Math.min(...remainingRatios) : 1;
+  dotEl.classList.remove('warn', 'danger');
+  if (isHourlyPaused || minRemainingRatio <= 0.05) {
+    dotEl.classList.add('danger');
+  } else if (minRemainingRatio <= 0.25) {
+    dotEl.classList.add('warn');
+  }
+
+  tips.push('Click to refresh');
+  pillEl.title = tips.join(' | ');
+}
+
 function updateRateLimitPill(info) {
   if (!info) return;
-  const el = document.getElementById('rate-limit-text');
-  const resetTime = info.reset ? new Date(info.reset * 1000).toLocaleTimeString() : '';
-  el.textContent = `API: ${info.remaining}/${info.limit} left${resetTime ? ` (resets ${resetTime})` : ''}`;
+  state.rateLimit = info;
+  renderQuotaPill();
 }
 
 function updateSecondaryLimitPill(sec) {
   if (!sec) return;
-  const textEl = document.getElementById('secondary-limit-text');
-  const dotEl = document.getElementById('secondary-limit-dot');
-  const pillEl = document.getElementById('secondary-limit-pill');
-  if (!textEl || !dotEl || !pillEl) return;
-
-  const isHourlyPaused = Boolean(sec.hourlyBlockedUntil && sec.hourlyBlockedUntil > Date.now());
-  const pauseLabel = isHourlyPaused
-    ? ` (paused until ${new Date(sec.hourlyBlockedUntil).toLocaleTimeString()})`
-    : '';
-  textEl.textContent = `Writes: ${sec.postsLastMinute}/${sec.postsPerMinuteLimit} min • ${sec.postsLastHour}/${sec.postsPerHourLimit} hr${pauseLabel}`;
-
-  const ratios = [
-    sec.postsLastMinute / Math.max(1, sec.postsPerMinuteLimit),
-    sec.postsLastHour / Math.max(1, sec.postsPerHourLimit),
-    sec.pointsLastMinute / Math.max(1, sec.pointsPerMinuteLimit),
-  ];
-  const maxRatio = Math.max(...ratios);
-  dotEl.classList.remove('warn', 'danger');
-  if (isHourlyPaused || maxRatio >= 0.95) {
-    dotEl.classList.add('danger');
-  } else if (maxRatio >= 0.75) {
-    dotEl.classList.add('warn');
-  }
-
-  let tip = `Estimated GitHub secondary write usage — ${sec.postsLastMinute}/${sec.postsPerMinuteLimit} POSTs/min, ${sec.postsLastHour}/${sec.postsPerHourLimit} POSTs/hr, ${sec.pointsLastMinute}/${sec.pointsPerMinuteLimit} pts/min`;
-  if (sec.nextMinuteResetAt && sec.postsLastMinute > 0) {
-    tip += ` • Min slot frees ${new Date(sec.nextMinuteResetAt).toLocaleTimeString()}`;
-  }
-  if (sec.nextHourResetAt && sec.postsLastHour > 0) {
-    tip += ` • Hr slot frees ${new Date(sec.nextHourResetAt).toLocaleTimeString()}`;
-  }
-  pillEl.title = tip;
+  state.secondaryRateLimit = sec;
+  renderQuotaPill();
 }
 
 function renderStagePills(currentStage, status) {
