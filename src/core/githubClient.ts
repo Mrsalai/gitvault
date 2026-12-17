@@ -19,6 +19,7 @@ export interface GitHubClientOptions {
   maxRateLimitRetries?: number;
   minPostIntervalMs?: number;
   hourlyPauseMs?: number;
+  hourlyProbeIntervalMs?: number;
   hourlyConfirmAttempts?: number;
   secondaryBackoffSeconds?: number[];
   signal?: AbortSignal;
@@ -120,11 +121,14 @@ export class GitHubClient {
   private readonly maxRateLimitRetries: number;
   private readonly minPostIntervalMs: number;
   private readonly hourlyPauseMs: number;
+  private readonly hourlyProbeIntervalMs: number;
   private readonly hourlyConfirmAttempts: number;
   private readonly secondaryBackoffSeconds: number[];
   private currentPostIntervalMs: number;
   private readonly signal?: AbortSignal;
   private pauseUntilMs = 0;
+  private localHourlyBlockedUntilMs = 0;
+  private hourlyProbeInFlight = false;
   private nextPostAtMs = 0;
   private nextMutationAtMs = 0;
   private mutationGate: Promise<void> = Promise.resolve();
@@ -146,6 +150,7 @@ export class GitHubClient {
     this.maxRateLimitRetries = options.maxRateLimitRetries ?? (this.waitOnRateLimit ? 15 : 3);
     this.minPostIntervalMs = Math.max(0, options.minPostIntervalMs ?? 0);
     this.hourlyPauseMs = Math.max(10, options.hourlyPauseMs ?? 3_600_000);
+    this.hourlyProbeIntervalMs = Math.max(10, options.hourlyProbeIntervalMs ?? 180_000);
     this.hourlyConfirmAttempts = Math.max(1, options.hourlyConfirmAttempts ?? 3);
     this.secondaryBackoffSeconds = options.secondaryBackoffSeconds ?? [30, 60, 120, 180, 300];
     this.currentPostIntervalMs = this.minPostIntervalMs;
@@ -179,20 +184,41 @@ export class GitHubClient {
     }
   }
 
-  private async sleepWithCountdown(waitMs: number, resetAtMs: number, prefix: string): Promise<void> {
-    if (waitMs <= 15_000) {
-      await sleepAbortable(waitMs, this.signal);
+  private getEffectiveHourlyBlockedUntil(now = Date.now()): number | null {
+    const external = this.getHourlyBlockedUntil?.() ?? null;
+    const activeExternal = external !== null && external > now ? external : null;
+    const activeLocal = this.localHourlyBlockedUntilMs > now ? this.localHourlyBlockedUntilMs : null;
+    if (activeExternal !== null && activeLocal !== null) {
+      return Math.min(activeExternal, activeLocal);
+    }
+    return activeExternal ?? activeLocal;
+  }
+
+  private async sleepHourlyProbeSlice(
+    sliceMs: number,
+    resetAtMs: number,
+    prefix = 'Hourly secondary limit'
+  ): Promise<void> {
+    if (sliceMs <= 15_000) {
+      await sleepAbortable(sliceMs, this.signal);
       return;
     }
 
-    const endMs = Date.now() + waitMs;
+    const sliceEndMs = Date.now() + sliceMs;
     const resetTimeStr = new Date(resetAtMs).toLocaleTimeString();
     while (true) {
-      const remainingMs = endMs - Date.now();
-      if (remainingMs <= 0) break;
-      const remainingMin = Math.ceil(remainingMs / 60_000);
-      this.onWait?.(`${prefix} — ${remainingMin}m remaining (resumes at ${resetTimeStr})`);
-      await sleepAbortable(Math.min(remainingMs, 60_000), this.signal);
+      const now = Date.now();
+      const remainingSliceMs = sliceEndMs - now;
+      if (remainingSliceMs <= 0) break;
+
+      const totalMin = Math.max(1, Math.ceil((resetAtMs - now) / 60_000));
+      const probeMin = Math.max(1, Math.ceil(remainingSliceMs / 60_000));
+      const msg =
+        resetAtMs - sliceEndMs > 10_000
+          ? `${prefix} — ${totalMin}m remaining (resumes by ${resetTimeStr}; next check in ${probeMin}m)`
+          : `${prefix} — ${totalMin}m remaining (resumes at ${resetTimeStr})`;
+      this.onWait?.(msg);
+      await sleepAbortable(Math.min(remainingSliceMs, 30_000), this.signal);
     }
   }
 
@@ -287,28 +313,58 @@ export class GitHubClient {
 
     let rateAttempt = 0;
     let transientAttempt = 0;
+    let allowHourlyProbeNow = false;
+    let hourlyProbeCount = 0;
+    const maxHourlyProbes = 120;
 
     while (true) {
       if (this.waitOnRateLimit && method === 'POST') {
-        const knownBlockedUntil = this.getHourlyBlockedUntil?.() ?? null;
-        if (knownBlockedUntil !== null && knownBlockedUntil > Date.now()) {
-          const waitMs = knownBlockedUntil - Date.now();
-          const alreadyWaiting = this.pauseUntilMs >= knownBlockedUntil;
-          this.pauseUntilMs = Math.max(this.pauseUntilMs, knownBlockedUntil);
-          if (!alreadyWaiting) {
-            const msg = `Remembered hourly secondary limit still active — pausing for ${Math.max(1, Math.round(waitMs / 60_000))}m until ${new Date(knownBlockedUntil).toLocaleTimeString()}...`;
-            this.onLog?.(msg);
-            this.onWait?.(msg);
-            await this.sleepWithCountdown(waitMs, knownBlockedUntil, 'Hourly secondary limit');
-          } else {
-            await sleepAbortable(waitMs, this.signal);
+        const knownBlockedUntil = this.getEffectiveHourlyBlockedUntil();
+        if (knownBlockedUntil !== null && knownBlockedUntil > Date.now() && !allowHourlyProbeNow) {
+          const remainingMs = knownBlockedUntil - Date.now();
+          if (this.hourlyProbeInFlight) {
+            await sleepAbortable(Math.min(remainingMs, 5_000), this.signal);
+            continue;
           }
-          continue;
+
+          const sliceMs = Math.min(remainingMs, this.hourlyProbeIntervalMs);
+          this.hourlyProbeInFlight = true;
+          let handedOffToFetch = false;
+          try {
+            this.pauseUntilMs = Math.max(this.pauseUntilMs, Date.now() + sliceMs);
+            if (hourlyProbeCount === 0 && rateAttempt === 0) {
+              const waitMin = Math.max(1, Math.round(remainingMs / 60_000));
+              const checkMin = Math.max(1, Math.round(this.hourlyProbeIntervalMs / 60_000));
+              const msg = `Remembered hourly secondary limit still active — pausing for ${waitMin}m until ${new Date(knownBlockedUntil).toLocaleTimeString()} (checking every ${checkMin}m)...`;
+              this.onLog?.(msg);
+              this.onWait?.(msg);
+            }
+            await this.sleepHourlyProbeSlice(sliceMs, knownBlockedUntil);
+            if (Date.now() < knownBlockedUntil && hourlyProbeCount < maxHourlyProbes) {
+              allowHourlyProbeNow = true;
+              hourlyProbeCount += 1;
+              this.pauseUntilMs = 0;
+              const checkMsg = 'Checking if hourly secondary limit has lifted...';
+              this.onLog?.(checkMsg);
+              this.onWait?.(checkMsg);
+              handedOffToFetch = true;
+            } else {
+              this.localHourlyBlockedUntilMs = 0;
+              continue;
+            }
+          } finally {
+            if (!handedOffToFetch) {
+              this.hourlyProbeInFlight = false;
+            }
+          }
         }
       }
 
+      const isHourlyProbe = allowHourlyProbeNow;
+      allowHourlyProbeNow = false;
+
       const doFetch = () => {
-        if (isMutation) {
+        if (isMutation && !isHourlyProbe) {
           this.onMutation?.(method, url);
         }
         return fetch(url, {
@@ -344,6 +400,10 @@ export class GitHubClient {
           continue;
         }
         throw err;
+      } finally {
+        if (isHourlyProbe) {
+          this.hourlyProbeInFlight = false;
+        }
       }
 
       const rateInfo = this.emitRateLimit(response.headers);
@@ -407,6 +467,26 @@ export class GitHubClient {
             (retryAfterMs !== null || response.status === 429 || isSecondaryRateLimitBody(clonedText));
 
           if (isSecondary) {
+            if (isHourlyProbe) {
+              this.consecutiveSecondaryFailures = 0;
+              let resetAtMs = this.getEffectiveHourlyBlockedUntil() ?? Date.now() + this.hourlyPauseMs;
+              if (retryAfterMs !== null && retryAfterMs >= 600_000) {
+                resetAtMs = Date.now() + retryAfterMs + 1000;
+                this.localHourlyBlockedUntilMs = resetAtMs;
+                const adjusted = this.onHourlyRateLimit?.(resetAtMs, true);
+                if (typeof adjusted === 'number' && adjusted > Date.now()) {
+                  resetAtMs = adjusted;
+                  this.localHourlyBlockedUntilMs = resetAtMs;
+                }
+              }
+              const nextCheckMs = Math.min(Math.max(0, resetAtMs - Date.now()), this.hourlyProbeIntervalMs);
+              const nextCheckMin = Math.max(1, Math.round(nextCheckMs / 60_000));
+              this.onLog?.(
+                `Hourly secondary limit still active — checking again in ${nextCheckMin}m (resumes by ${new Date(resetAtMs).toLocaleTimeString()}).`
+              );
+              continue;
+            }
+
             this.consecutiveSecondaryFailures += 1;
             const shouldVerifyHourly =
               (retryAfterMs !== null && retryAfterMs >= 600_000) ||
@@ -422,7 +502,7 @@ export class GitHubClient {
                   const msg = `Primary GitHub API rate limit exhausted (${core.remaining}/${core.limit}) — pausing until ${new Date(core.reset * 1000).toLocaleTimeString()}...`;
                   this.onLog?.(msg);
                   this.onWait?.(msg);
-                  await this.sleepWithCountdown(waitMs, core.reset * 1000, 'Primary rate limit');
+                  await this.sleepHourlyProbeSlice(waitMs, core.reset * 1000, 'Primary rate limit');
                   this.consecutiveSecondaryFailures = 0;
                   continue;
                 }
@@ -434,23 +514,22 @@ export class GitHubClient {
               if (hasExplicitRetryAfter) {
                 resetAtMs = Date.now() + retryAfterMs + 1000;
               } else {
-                const existingReset = this.getHourlyBlockedUntil?.() ?? null;
-                resetAtMs = existingReset && existingReset > Date.now() ? existingReset : Date.now() + this.hourlyPauseMs;
+                const existingReset = this.getEffectiveHourlyBlockedUntil();
+                resetAtMs = existingReset ?? Date.now() + this.hourlyPauseMs;
               }
               const adjusted = this.onHourlyRateLimit?.(resetAtMs, hasExplicitRetryAfter);
               if (typeof adjusted === 'number' && adjusted > Date.now()) {
                 resetAtMs = adjusted;
               }
-              const pauseMs = Math.max(1000, resetAtMs - Date.now());
-              this.pauseUntilMs = Math.max(this.pauseUntilMs, resetAtMs);
+              this.localHourlyBlockedUntilMs = resetAtMs;
+              const checkMin = Math.max(1, Math.round(this.hourlyProbeIntervalMs / 60_000));
               this.consecutiveSecondaryFailures = 0;
               this.consecutiveCleanPosts = 0;
               rateAttempt += 1;
               const coreInfo = core ? `${core.remaining}/${core.limit} primary left` : 'checked /rate_limit';
-              const msg = `Hourly secondary write limit confirmed (${coreInfo}${snippet ? `, "${snippet}"` : ''}) — pausing for ${Math.max(1, Math.round(pauseMs / 60_000))}m until ${new Date(resetAtMs).toLocaleTimeString()} (retry ${rateAttempt}/${maxRateRetries})`;
+              const msg = `Hourly secondary write limit confirmed (${coreInfo}${snippet ? `, "${snippet}"` : ''}) — pausing until ${new Date(resetAtMs).toLocaleTimeString()} (checking every ${checkMin}m, retry ${rateAttempt}/${maxRateRetries})`;
               this.onLog?.(msg);
               this.onWait?.(msg);
-              await this.sleepWithCountdown(pauseMs, resetAtMs, 'Hourly secondary limit');
               continue;
             }
           }
@@ -496,6 +575,12 @@ export class GitHubClient {
       }
 
       if (isMutation && response.ok) {
+        if (isHourlyProbe) {
+          this.localHourlyBlockedUntilMs = 0;
+          this.pauseUntilMs = 0;
+          this.onMutation?.(method, url);
+          this.onLog?.('Hourly secondary limit lifted early — resuming writes!');
+        }
         this.consecutiveSecondaryFailures = 0;
         this.onMutationSuccess?.(method);
       }

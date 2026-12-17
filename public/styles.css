@@ -417,6 +417,16 @@ code, pre {
   color: var(--muted);
 }
 
+.progress-wait-banner {
+  margin-top: 8px;
+  padding: 7px 10px;
+  border-radius: 6px;
+  border: 1px solid rgba(210, 153, 34, 0.45);
+  background: rgba(210, 153, 34, 0.12);
+  color: var(--warn-text);
+  font-size: 12px;
+}
+
 .stage-pills {
   display: flex;
   flex-wrap: wrap;

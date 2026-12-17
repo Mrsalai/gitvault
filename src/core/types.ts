@@ -431,6 +431,7 @@ export type RestoreStage =
 export interface RestoreProgressEvent {
   stage: RestoreStage;
   message: string;
+  waitMessage?: string | null;
   current?: number;
   total?: number;
   percent?: number;

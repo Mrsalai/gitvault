@@ -11,6 +11,7 @@ describe('GitHubClient', () => {
   let lastAuthHeader: string | undefined;
   const transientHits = new Set<number>();
   let hourlyTestAttempts = 0;
+  let hourlyEarlyLiftAttempts = 0;
   let rateLimitProbeCount = 0;
 
   before(async () => {
@@ -110,6 +111,18 @@ describe('GitHubClient', () => {
         }
         res.writeHead(200, { 'content-type': 'application/json' });
         res.end(JSON.stringify({ ok: true, attempts: hourlyTestAttempts }));
+        return;
+      }
+
+      if (url.pathname === '/hourly-early-lift') {
+        hourlyEarlyLiftAttempts += 1;
+        if (hourlyEarlyLiftAttempts <= 4) {
+          res.writeHead(429, { 'content-type': 'application/json' });
+          res.end(JSON.stringify({ message: 'You have exceeded a secondary rate limit.' }));
+          return;
+        }
+        res.writeHead(200, { 'content-type': 'application/json' });
+        res.end(JSON.stringify({ ok: true, attempts: hourlyEarlyLiftAttempts }));
         return;
       }
 
@@ -253,5 +266,40 @@ describe('GitHubClient', () => {
     assert.ok(res.ts >= blockedUntil - 10, `Expected POST at/after ${blockedUntil}, got ${res.ts}`);
     assert.equal(onHourlyCalled, false);
     assert.ok(waitMessages.some((m) => /Remembered hourly secondary limit still active/i.test(m)));
+  });
+
+  it('periodically probes during hourly pause and resumes early once lifted', async () => {
+    hourlyEarlyLiftAttempts = 0;
+    const logs: string[] = [];
+    let mutationSuccessCount = 0;
+    let mutationsRecorded = 0;
+
+    const t0 = Date.now();
+    const client = new GitHubClient({
+      apiBaseUrl: baseUrl,
+      waitOnRateLimit: true,
+      maxRateLimitRetries: 5,
+      hourlyConfirmAttempts: 3,
+      hourlyPauseMs: 15_000,
+      hourlyProbeIntervalMs: 60,
+      secondaryBackoffSeconds: [0.01, 0.01],
+      onMutation: () => {
+        mutationsRecorded += 1;
+      },
+      onMutationSuccess: () => {
+        mutationSuccessCount += 1;
+      },
+      onLog: (msg) => logs.push(msg),
+    });
+
+    const res = await client.postJson<{ ok: boolean; attempts: number }>('/hourly-early-lift', { probe: true });
+    const elapsedMs = Date.now() - t0;
+    assert.equal(res.ok, true);
+    assert.equal(res.attempts, 5);
+    assert.ok(elapsedMs < 6_000, `Expected early probe lift well under 15000ms, got ${elapsedMs}ms`);
+    assert.equal(mutationSuccessCount, 1);
+    // 3 initial failed POSTs + 1 successful final probe POST (failed probe #4 must NOT inflate post count)
+    assert.equal(mutationsRecorded, 4);
+    assert.ok(logs.some((l) => /Hourly secondary limit lifted early/i.test(l)));
   });
 });

@@ -984,6 +984,18 @@ function appendRestoreLogLine(line) {
   box.scrollTop = box.scrollHeight;
 }
 
+function updateRestoreWaitBanner(waitMessage, isRunning) {
+  const banner = document.getElementById('restore-wait-banner');
+  if (!banner) return;
+  if (isRunning && waitMessage) {
+    banner.textContent = waitMessage;
+    banner.classList.remove('hidden');
+  } else {
+    banner.textContent = '';
+    banner.classList.add('hidden');
+  }
+}
+
 function renderRestoreJobState(job) {
   const fill = document.getElementById('restore-progress-bar-fill');
   const stageLbl = document.getElementById('restore-progress-stage-label');
@@ -1004,6 +1016,7 @@ function renderRestoreJobState(job) {
   stageLbl.textContent = job.message || job.stage;
   pctLbl.textContent = `${pct}%`;
   subtitle.textContent = `${job.targetRepo} — ${job.status.toUpperCase()}`;
+  updateRestoreWaitBanner(job.waitMessage, job.status === 'running');
 
   cancelBtn.classList.toggle('hidden', job.status !== 'running');
   startBtn.disabled = job.status === 'running';
@@ -1073,6 +1086,7 @@ function subscribeToRestoreJob(jobId) {
       document.getElementById('restore-progress-percent-label').textContent = `${data.percent}%`;
     }
     document.getElementById('restore-progress-stage-label').textContent = data.message || data.stage;
+    updateRestoreWaitBanner(data.waitMessage, true);
     renderRestoreStagePills(data.stage, 'running');
     if (data.rateLimit) updateRateLimitPill(data.rateLimit);
   });

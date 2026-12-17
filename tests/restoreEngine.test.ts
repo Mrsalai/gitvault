@@ -706,5 +706,12 @@ describe('runRestore integration', () => {
     assert.equal(lastPrProgress.current, 1);
     assert.equal(lastPrProgress.total, 1);
     assert.match(lastPrProgress.message, /All 1 pull requests already restored/);
+
+    const waitEvents = progressEvents.filter((ev) => Boolean(ev.waitMessage));
+    assert.ok(waitEvents.length >= 1, 'Expected at least one waitMessage progress event from 429 retry');
+    for (const we of waitEvents) {
+      assert.doesNotMatch(we.message, /rate limit/i, 'Progress message must remain visible while waiting');
+    }
+    assert.equal(lastPrProgress.waitMessage, null);
   });
 });

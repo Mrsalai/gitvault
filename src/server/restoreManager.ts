@@ -20,6 +20,7 @@ export interface PublicRestoreJob {
   stage: RestoreStage;
   percent: number;
   message: string;
+  waitMessage?: string | null;
   logs: string[];
   rateLimit?: RateLimitInfo;
   secondaryRateLimit?: SecondaryRateLimitSnapshot;
@@ -89,6 +90,7 @@ export class RestoreManager {
       stage: job.stage,
       percent: job.percent,
       message: job.message,
+      waitMessage: job.waitMessage,
       logs: [...job.logs],
       rateLimit: job.rateLimit,
       secondaryRateLimit: job.secondaryRateLimit,
@@ -146,6 +148,7 @@ export class RestoreManager {
       onProgress: (ev) => {
         job.stage = ev.stage;
         job.message = ev.message;
+        job.waitMessage = ev.waitMessage ?? null;
         if (typeof ev.percent === 'number') {
           job.percent = ev.percent;
         }
@@ -157,6 +160,7 @@ export class RestoreManager {
           stage: job.stage,
           percent: job.percent,
           message: job.message,
+          waitMessage: job.waitMessage,
           rateLimit: job.rateLimit,
         });
       },
@@ -188,11 +192,25 @@ export class RestoreManager {
       },
       getHourlyBlockedUntil: () => this.secondaryTracker?.getSuggestedHourlyResetAt() ?? null,
       onMutationSuccess: (method) => {
-        if (!this.secondaryTracker || method !== 'POST') return;
-        const { snapshot, changed } = this.secondaryTracker.clearHourlyExhausted();
-        if (changed) {
-          job.secondaryRateLimit = snapshot;
-          this.emitJobEvent(job, 'secondarylimit', snapshot);
+        const hadWaitBanner = Boolean(job.waitMessage);
+        if (hadWaitBanner) {
+          job.waitMessage = null;
+        }
+        if (this.secondaryTracker && method === 'POST') {
+          const { snapshot, changed } = this.secondaryTracker.clearHourlyExhausted();
+          if (changed) {
+            job.secondaryRateLimit = snapshot;
+            this.emitJobEvent(job, 'secondarylimit', snapshot);
+          }
+        }
+        if (hadWaitBanner) {
+          this.emitJobEvent(job, 'progress', {
+            stage: job.stage,
+            percent: job.percent,
+            message: job.message,
+            waitMessage: null,
+            rateLimit: job.rateLimit,
+          });
         }
       },
     })
@@ -203,6 +221,7 @@ export class RestoreManager {
         job.stage = 'completed';
         job.percent = 100;
         job.message = `Restore completed for ${report.targetRepo}`;
+        job.waitMessage = null;
         job.report = report;
         job.finishedAt = new Date().toISOString();
         this.appendLog(job, job.message);
@@ -217,6 +236,7 @@ export class RestoreManager {
         job.status = aborted ? 'cancelled' : 'failed';
         job.error = aborted ? 'Restore cancelled by user.' : errorObj.message;
         job.message = job.error;
+        job.waitMessage = null;
         job.finishedAt = new Date().toISOString();
         this.appendLog(job, `Error: ${job.error}`);
         this.persistJob(job, true);

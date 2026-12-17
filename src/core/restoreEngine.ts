@@ -359,9 +359,15 @@ export async function runRestore(
 
   const log = (msg: string) => callbacks.onLog?.(msg);
   let currentStage: RestoreProgressEvent['stage'] = 'validating';
+  let lastProgressMessage = '';
   const progress = (event: RestoreProgressEvent) => {
     currentStage = event.stage;
-    callbacks.onProgress?.(event);
+    if (event.waitMessage === undefined) {
+      lastProgressMessage = event.message;
+      callbacks.onProgress?.({ ...event, waitMessage: null });
+    } else {
+      callbacks.onProgress?.(event);
+    }
   };
 
   const stats = {
@@ -412,7 +418,12 @@ export async function runRestore(
       apiBaseUrl: options.apiBaseUrl,
       onRateLimit: callbacks.onRateLimit,
       onLog: log,
-      onWait: (msg) => progress({ stage: currentStage, message: msg }),
+      onWait: (msg) =>
+        progress({
+          stage: currentStage,
+          message: lastProgressMessage || msg,
+          waitMessage: msg,
+        }),
       onMutation: callbacks.onMutation,
       onHourlyRateLimit: callbacks.onHourlyRateLimit,
       getHourlyBlockedUntil: callbacks.getHourlyBlockedUntil,
