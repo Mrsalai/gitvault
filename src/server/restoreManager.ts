@@ -179,12 +179,14 @@ export class RestoreManager {
         job.secondaryRateLimit = snapshot;
         this.emitJobEvent(job, 'secondarylimit', snapshot);
       },
-      onHourlyRateLimit: (resetAtMs) => {
-        if (!this.secondaryTracker) return;
-        const snapshot = this.secondaryTracker.markHourlyExhausted(resetAtMs);
+      onHourlyRateLimit: (resetAtMs, explicit) => {
+        if (!this.secondaryTracker) return resetAtMs;
+        const snapshot = this.secondaryTracker.markHourlyExhausted(resetAtMs, Date.now(), Boolean(explicit));
         job.secondaryRateLimit = snapshot;
         this.emitJobEvent(job, 'secondarylimit', snapshot);
+        return snapshot.hourlyBlockedUntil ?? resetAtMs;
       },
+      getHourlyBlockedUntil: () => this.secondaryTracker?.getSuggestedHourlyResetAt() ?? null,
       onMutationSuccess: (method) => {
         if (!this.secondaryTracker || method !== 'POST') return;
         const { snapshot, changed } = this.secondaryTracker.clearHourlyExhausted();

@@ -232,4 +232,26 @@ describe('GitHubClient', () => {
     assert.equal(rateLimitProbeCount, 1);
     assert.ok(hourlyResetReceived !== null && hourlyResetReceived > Date.now() - 1000);
   });
+
+  it('waits out remembered hourly secondary block before sending POST without resetting timer', async () => {
+    const blockedUntil = Date.now() + 140;
+    const waitMessages: string[] = [];
+    let onHourlyCalled = false;
+
+    const client = new GitHubClient({
+      apiBaseUrl: baseUrl,
+      waitOnRateLimit: true,
+      getHourlyBlockedUntil: () => (Date.now() < blockedUntil ? blockedUntil : null),
+      onHourlyRateLimit: () => {
+        onHourlyCalled = true;
+      },
+      onWait: (msg) => waitMessages.push(msg),
+    });
+
+    const res = await client.postJson<{ method: string; ts: number }>('/dual-clock', { remembered: true });
+    assert.equal(res.method, 'POST');
+    assert.ok(res.ts >= blockedUntil - 10, `Expected POST at/after ${blockedUntil}, got ${res.ts}`);
+    assert.equal(onHourlyCalled, false);
+    assert.ok(waitMessages.some((m) => /Remembered hourly secondary limit still active/i.test(m)));
+  });
 });

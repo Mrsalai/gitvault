@@ -38,7 +38,8 @@ export interface RestoreCallbacks {
   onLog?: (message: string) => void;
   onRateLimit?: (info: RateLimitInfo) => void;
   onMutation?: (method: string, url: string) => void;
-  onHourlyRateLimit?: (resetAtMs: number) => void;
+  onHourlyRateLimit?: (resetAtMs: number, explicit?: boolean) => number | void;
+  getHourlyBlockedUntil?: () => number | null;
   onMutationSuccess?: (method: string) => void;
   signal?: AbortSignal;
 }
@@ -414,6 +415,7 @@ export async function runRestore(
       onWait: (msg) => progress({ stage: currentStage, message: msg }),
       onMutation: callbacks.onMutation,
       onHourlyRateLimit: callbacks.onHourlyRateLimit,
+      getHourlyBlockedUntil: callbacks.getHourlyBlockedUntil,
       onMutationSuccess: callbacks.onMutationSuccess,
       waitOnRateLimit: true,
       maxRateLimitRetries: 30,

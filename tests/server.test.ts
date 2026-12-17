@@ -393,10 +393,15 @@ describe('Express API server', () => {
       await tracker.flush();
 
       // Correct hourly counter to 500/500 when GitHub confirms hourly secondary limit
-      const futureReset = now + 3_600_000;
-      const blockedSnap = tracker.markHourlyExhausted(futureReset, now);
+      const earlierReset = now + 1_200_000;
+      const blockedSnap = tracker.markHourlyExhausted(earlierReset, now, false);
       assert.equal(blockedSnap.postsLastHour, 500);
-      assert.equal(blockedSnap.hourlyBlockedUntil, futureReset);
+      assert.equal(blockedSnap.hourlyBlockedUntil, earlierReset);
+      assert.equal(tracker.getSuggestedHourlyResetAt(now), earlierReset);
+
+      // Re-hitting without explicit Retry-After must NOT extend an earlier active block back to 1h
+      const nonExtendedSnap = tracker.markHourlyExhausted(now + 3_600_000, now, false);
+      assert.equal(nonExtendedSnap.hourlyBlockedUntil, earlierReset);
       await tracker.flush();
 
       const reloaded = new SecondaryRateTracker(trackerDir);
@@ -404,7 +409,7 @@ describe('Express API server', () => {
       const reloadedSnap = reloaded.getSnapshot(now);
       assert.equal(reloadedSnap.postsLastMinute, 1);
       assert.equal(reloadedSnap.postsLastHour, 500);
-      assert.equal(reloadedSnap.hourlyBlockedUntil, futureReset);
+      assert.equal(reloadedSnap.hourlyBlockedUntil, earlierReset);
       assert.equal(reloadedSnap.pointsLastMinute, 10);
 
       const { app: secApp } = createApp(trackerDir);
@@ -424,7 +429,7 @@ describe('Express API server', () => {
         };
         assert.equal(body.secondaryRateLimit.postsLastMinute, 1);
         assert.equal(body.secondaryRateLimit.postsLastHour, 500);
-        assert.equal(body.secondaryRateLimit.hourlyBlockedUntil, futureReset);
+        assert.equal(body.secondaryRateLimit.hourlyBlockedUntil, earlierReset);
         assert.equal(body.secondaryRateLimit.pointsLastMinute, 10);
       } finally {
         await new Promise<void>((resolve, reject) =>

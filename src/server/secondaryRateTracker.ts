@@ -56,10 +56,39 @@ export class SecondaryRateTracker {
     return snapshot;
   }
 
-  markHourlyExhausted(resetAtMs = Date.now() + ONE_HOUR_MS, now = Date.now()): SecondaryRateLimitSnapshot {
+  getSuggestedHourlyResetAt(now = Date.now()): number | null {
+    this.prune(now);
+    if (this.hourlyBlockedUntilMs !== null && this.hourlyBlockedUntilMs > now) {
+      return this.hourlyBlockedUntilMs;
+    }
+    if (this.postTimestamps.length >= SECONDARY_POSTS_PER_HOUR_LIMIT) {
+      const rollingReset = Math.min(...this.postTimestamps) + ONE_HOUR_MS;
+      if (rollingReset > now) {
+        return rollingReset;
+      }
+    }
+    return null;
+  }
+
+  markHourlyExhausted(
+    resetAtMs = Date.now() + ONE_HOUR_MS,
+    now = Date.now(),
+    explicit = false
+  ): SecondaryRateLimitSnapshot {
     this.prune(now);
     if (resetAtMs > now) {
-      this.hourlyBlockedUntilMs = Math.max(this.hourlyBlockedUntilMs ?? 0, resetAtMs);
+      let nextResetAt = resetAtMs;
+      if (!explicit) {
+        if (this.hourlyBlockedUntilMs !== null && this.hourlyBlockedUntilMs > now) {
+          nextResetAt = Math.min(this.hourlyBlockedUntilMs, resetAtMs);
+        } else if (this.postTimestamps.length >= SECONDARY_POSTS_PER_HOUR_LIMIT) {
+          const rollingReset = Math.min(...this.postTimestamps) + ONE_HOUR_MS;
+          if (rollingReset > now) {
+            nextResetAt = Math.min(rollingReset, resetAtMs);
+          }
+        }
+      }
+      this.hourlyBlockedUntilMs = nextResetAt;
       this.lastFlushAtMs = now;
       void this.flush().catch(() => undefined);
     }

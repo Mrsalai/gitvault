@@ -365,6 +365,7 @@ export function createApp(defaultOutputDir: string): {
 
   app.post('/api/restores', async (req: Request, res: Response) => {
     try {
+      await trackerReady;
       const body = (req.body ?? {}) as Partial<RestoreOptions> & {
         archiveId?: string;
         useEnvToken?: boolean;

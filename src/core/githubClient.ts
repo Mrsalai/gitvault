@@ -12,7 +12,8 @@ export interface GitHubClientOptions {
   onLog?: (msg: string) => void;
   onWait?: (message: string) => void;
   onMutation?: (method: string, url: string) => void;
-  onHourlyRateLimit?: (resetAtMs: number) => void;
+  onHourlyRateLimit?: (resetAtMs: number, explicit?: boolean) => number | void;
+  getHourlyBlockedUntil?: () => number | null;
   onMutationSuccess?: (method: string) => void;
   waitOnRateLimit?: boolean;
   maxRateLimitRetries?: number;
@@ -112,7 +113,8 @@ export class GitHubClient {
   private readonly onLog?: (msg: string) => void;
   private readonly onWait?: (message: string) => void;
   private readonly onMutation?: (method: string, url: string) => void;
-  private readonly onHourlyRateLimit?: (resetAtMs: number) => void;
+  private readonly onHourlyRateLimit?: (resetAtMs: number, explicit?: boolean) => number | void;
+  private readonly getHourlyBlockedUntil?: () => number | null;
   private readonly onMutationSuccess?: (method: string) => void;
   private readonly waitOnRateLimit: boolean;
   private readonly maxRateLimitRetries: number;
@@ -138,6 +140,7 @@ export class GitHubClient {
     this.onWait = options.onWait;
     this.onMutation = options.onMutation;
     this.onHourlyRateLimit = options.onHourlyRateLimit;
+    this.getHourlyBlockedUntil = options.getHourlyBlockedUntil;
     this.onMutationSuccess = options.onMutationSuccess;
     this.waitOnRateLimit = Boolean(options.waitOnRateLimit);
     this.maxRateLimitRetries = options.maxRateLimitRetries ?? (this.waitOnRateLimit ? 15 : 3);
@@ -286,6 +289,24 @@ export class GitHubClient {
     let transientAttempt = 0;
 
     while (true) {
+      if (this.waitOnRateLimit && method === 'POST') {
+        const knownBlockedUntil = this.getHourlyBlockedUntil?.() ?? null;
+        if (knownBlockedUntil !== null && knownBlockedUntil > Date.now()) {
+          const waitMs = knownBlockedUntil - Date.now();
+          const alreadyWaiting = this.pauseUntilMs >= knownBlockedUntil;
+          this.pauseUntilMs = Math.max(this.pauseUntilMs, knownBlockedUntil);
+          if (!alreadyWaiting) {
+            const msg = `Remembered hourly secondary limit still active — pausing for ${Math.max(1, Math.round(waitMs / 60_000))}m until ${new Date(knownBlockedUntil).toLocaleTimeString()}...`;
+            this.onLog?.(msg);
+            this.onWait?.(msg);
+            await this.sleepWithCountdown(waitMs, knownBlockedUntil, 'Hourly secondary limit');
+          } else {
+            await sleepAbortable(waitMs, this.signal);
+          }
+          continue;
+        }
+      }
+
       const doFetch = () => {
         if (isMutation) {
           this.onMutation?.(method, url);
@@ -408,11 +429,20 @@ export class GitHubClient {
               }
 
               // Primary quota has remaining requests -> hourly secondary limit (500/hr) confirmed!
-              const pauseMs =
-                retryAfterMs !== null && retryAfterMs >= 600_000 ? retryAfterMs + 1000 : this.hourlyPauseMs;
-              const resetAtMs = Date.now() + pauseMs;
+              const hasExplicitRetryAfter = retryAfterMs !== null && retryAfterMs >= 600_000;
+              let resetAtMs: number;
+              if (hasExplicitRetryAfter) {
+                resetAtMs = Date.now() + retryAfterMs + 1000;
+              } else {
+                const existingReset = this.getHourlyBlockedUntil?.() ?? null;
+                resetAtMs = existingReset && existingReset > Date.now() ? existingReset : Date.now() + this.hourlyPauseMs;
+              }
+              const adjusted = this.onHourlyRateLimit?.(resetAtMs, hasExplicitRetryAfter);
+              if (typeof adjusted === 'number' && adjusted > Date.now()) {
+                resetAtMs = adjusted;
+              }
+              const pauseMs = Math.max(1000, resetAtMs - Date.now());
               this.pauseUntilMs = Math.max(this.pauseUntilMs, resetAtMs);
-              this.onHourlyRateLimit?.(resetAtMs);
               this.consecutiveSecondaryFailures = 0;
               this.consecutiveCleanPosts = 0;
               rateAttempt += 1;
