@@ -48,7 +48,8 @@ export function createApp(defaultOutputDir: string): {
   const secondaryTracker = new SecondaryRateTracker(defaultOutputDir);
   const trackerReady = secondaryTracker.init().catch(() => undefined);
   const manager = new BackupManager(defaultOutputDir, persistRateLimit);
-  const restoreManager = new RestoreManager(persistRateLimit, secondaryTracker);
+  const restoreManager = new RestoreManager(persistRateLimit, secondaryTracker, defaultOutputDir);
+  const restoreReady = restoreManager.init().catch(() => undefined);
 
   app.use(express.json({ limit: '1mb' }));
 
@@ -445,11 +446,13 @@ export function createApp(defaultOutputDir: string): {
     }
   });
 
-  app.get('/api/restores/jobs', (_req: Request, res: Response) => {
+  app.get('/api/restores/jobs', async (_req: Request, res: Response) => {
+    await restoreReady;
     res.json({ jobs: restoreManager.listJobs() });
   });
 
-  app.get('/api/restores/jobs/:jobId/events', (req: Request, res: Response) => {
+  app.get('/api/restores/jobs/:jobId/events', async (req: Request, res: Response) => {
+    await restoreReady;
     const jobId = String(req.params.jobId);
     const job = restoreManager.getJob(jobId);
     if (!job) {

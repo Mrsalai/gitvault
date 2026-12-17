@@ -2,6 +2,7 @@ import fs from 'node:fs/promises';
 import path from 'node:path';
 import { ensureDir } from '../core/fsUtils.js';
 import type { RateLimitInfo, SecondaryRateHistory } from '../core/types.js';
+import type { PublicRestoreJob } from './restoreManager.js';
 
 export const TOKEN_FILE_NAME = '.gitvault-config.json';
 
@@ -9,6 +10,7 @@ interface TokenConfigFile {
   token?: string;
   rateLimit?: RateLimitInfo;
   secondaryHistory?: SecondaryRateHistory;
+  lastRestoreJob?: PublicRestoreJob;
   updatedAt?: string;
 }
 
@@ -47,8 +49,9 @@ async function writeConfigFile(configDir: string, data: TokenConfigFile): Promis
         data.secondaryHistory.mutationTimestamps.length > 0 ||
         typeof data.secondaryHistory.hourlyBlockedUntil === 'number')
   );
+  const hasLastRestore = Boolean(data.lastRestoreJob);
 
-  if (!hasToken && !hasRate && !hasSecondary) {
+  if (!hasToken && !hasRate && !hasSecondary && !hasLastRestore) {
     await fs.rm(filePath, { force: true });
     return filePath;
   }
@@ -58,6 +61,7 @@ async function writeConfigFile(configDir: string, data: TokenConfigFile): Promis
     ...(hasToken ? { token: data.token!.trim() } : {}),
     ...(hasRate ? { rateLimit: data.rateLimit } : {}),
     ...(hasSecondary ? { secondaryHistory: data.secondaryHistory } : {}),
+    ...(hasLastRestore ? { lastRestoreJob: data.lastRestoreJob } : {}),
     updatedAt: new Date().toISOString(),
   };
   await fs.writeFile(filePath, JSON.stringify(payload, null, 2) + '\n', {
@@ -137,6 +141,39 @@ export async function saveSecondaryHistory(configDir: string, history: Secondary
   await serializeConfigWrite(async () => {
     const existing = await readConfigFile(configDir);
     existing.secondaryHistory = history;
+    await writeConfigFile(configDir, existing);
+  });
+}
+
+export async function loadLastRestoreJob(configDir: string): Promise<PublicRestoreJob | null> {
+  const parsed = await readConfigFile(configDir);
+  const job = parsed.lastRestoreJob;
+  if (
+    job &&
+    typeof job.id === 'string' &&
+    typeof job.targetRepo === 'string' &&
+    typeof job.status === 'string' &&
+    typeof job.stage === 'string' &&
+    typeof job.startedAt === 'string'
+  ) {
+    return {
+      ...job,
+      logs: Array.isArray(job.logs) ? job.logs.filter((l) => typeof l === 'string') : [],
+      percent: typeof job.percent === 'number' ? job.percent : 0,
+      message: typeof job.message === 'string' ? job.message : '',
+    };
+  }
+  return null;
+}
+
+export async function saveLastRestoreJob(configDir: string, job: PublicRestoreJob): Promise<void> {
+  const trimmedJob: PublicRestoreJob = {
+    ...job,
+    logs: Array.isArray(job.logs) ? job.logs.slice(-200) : [],
+  };
+  await serializeConfigWrite(async () => {
+    const existing = await readConfigFile(configDir);
+    existing.lastRestoreJob = trimmedJob;
     await writeConfigFile(configDir, existing);
   });
 }

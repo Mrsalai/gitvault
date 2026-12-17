@@ -10,6 +10,7 @@ import type {
 } from '../core/types.js';
 import type { JobStatus } from './backupManager.js';
 import type { SecondaryRateTracker } from './secondaryRateTracker.js';
+import { loadLastRestoreJob, saveLastRestoreJob } from './tokenStore.js';
 
 export interface PublicRestoreJob {
   id: string;
@@ -37,13 +38,46 @@ export class RestoreManager {
   private readonly jobs = new Map<string, InternalRestoreJob>();
   private readonly onRateLimitUpdate?: (info: RateLimitInfo) => void;
   private readonly secondaryTracker?: SecondaryRateTracker;
+  private readonly configDir?: string;
+  private lastPersistMs = 0;
 
   constructor(
     onRateLimitUpdate?: (info: RateLimitInfo) => void,
-    secondaryTracker?: SecondaryRateTracker
+    secondaryTracker?: SecondaryRateTracker,
+    configDir?: string
   ) {
     this.onRateLimitUpdate = onRateLimitUpdate;
     this.secondaryTracker = secondaryTracker;
+    this.configDir = configDir;
+  }
+
+  async init(): Promise<void> {
+    if (!this.configDir) return;
+    const saved = await loadLastRestoreJob(this.configDir);
+    if (!saved) return;
+
+    if (saved.status === 'running') {
+      saved.status = 'cancelled';
+      saved.error = 'Server restarted while restore was running — click Restore to resume.';
+      saved.message = saved.error;
+      saved.finishedAt = new Date().toISOString();
+      saved.logs = [...(saved.logs ?? []), `[${saved.finishedAt.slice(11, 19)}] ${saved.error}`].slice(-200);
+      await saveLastRestoreJob(this.configDir, saved).catch(() => undefined);
+    }
+
+    this.jobs.set(saved.id, {
+      ...saved,
+      abortController: new AbortController(),
+      listeners: new Set(),
+    });
+  }
+
+  private persistJob(job: InternalRestoreJob, immediate = false): void {
+    if (!this.configDir) return;
+    const now = Date.now();
+    if (!immediate && now - this.lastPersistMs < 2000) return;
+    this.lastPersistMs = now;
+    void saveLastRestoreJob(this.configDir, this.toPublicJob(job)).catch(() => undefined);
   }
 
   private toPublicJob(job: InternalRestoreJob): PublicRestoreJob {
@@ -102,6 +136,7 @@ export class RestoreManager {
     };
 
     this.jobs.set(id, job);
+    this.persistJob(job, true);
 
     let lastRateLimitFlushMs = 0;
 
@@ -117,6 +152,7 @@ export class RestoreManager {
         if (ev.rateLimit) {
           job.rateLimit = ev.rateLimit;
         }
+        this.persistJob(job, false);
         this.emitJobEvent(job, 'progress', {
           stage: job.stage,
           percent: job.percent,
@@ -126,6 +162,7 @@ export class RestoreManager {
       },
       onLog: (msg) => {
         this.appendLog(job, msg);
+        this.persistJob(job, false);
       },
       onRateLimit: (info) => {
         job.rateLimit = info;
@@ -167,6 +204,7 @@ export class RestoreManager {
         job.report = report;
         job.finishedAt = new Date().toISOString();
         this.appendLog(job, job.message);
+        this.persistJob(job, true);
         this.emitJobEvent(job, 'done', this.toPublicJob(job));
       })
       .catch((err: unknown) => {
@@ -179,6 +217,7 @@ export class RestoreManager {
         job.message = job.error;
         job.finishedAt = new Date().toISOString();
         this.appendLog(job, `Error: ${job.error}`);
+        this.persistJob(job, true);
         this.emitJobEvent(job, 'done', this.toPublicJob(job));
       });
 

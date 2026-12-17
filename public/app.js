@@ -70,6 +70,100 @@ async function apiJson(url, options) {
   return data;
 }
 
+const STORAGE_ACTIVE_VIEW_KEY = 'gitvault:activeView';
+const STORAGE_RESTORE_JOB_KEY = 'gitvault:activeRestoreJobId';
+const STORAGE_RESTORE_FORM_KEY = 'gitvault:restoreForm';
+const RESTORE_CHECKBOX_NAMES = [
+  'createIfMissing',
+  'restoreGit',
+  'forcePush',
+  'restoreRepoSettings',
+  'restoreLabels',
+  'restoreMilestones',
+  'restoreIssues',
+  'restorePullRequests',
+  'restoreClosedPrsAsRealPrs',
+  'restoreReleases',
+  'restoreWiki',
+  'inlineComments',
+  'preserveNumberOrder',
+];
+
+function readStorageJson(key, fallback = null) {
+  try {
+    const raw = window.localStorage.getItem(key);
+    if (raw === null) return fallback;
+    return JSON.parse(raw);
+  } catch {
+    return fallback;
+  }
+}
+
+function writeStorageJson(key, value) {
+  try {
+    window.localStorage.setItem(key, JSON.stringify(value));
+  } catch {
+    // Ignore storage errors (private browsing / quota)
+  }
+}
+
+function saveRestoreFormState() {
+  const form = document.getElementById('restore-form');
+  if (!form) return;
+  const saved = {
+    archiveId: form.querySelector('[name="archiveId"]')?.value || '',
+    targetRepo: form.querySelector('[name="targetRepo"]')?.value || '',
+    visibility: form.querySelector('[name="visibility"]')?.value || 'same',
+    concurrency: form.querySelector('[name="concurrency"]')?.value || '4',
+    writeDelayMs: form.querySelector('[name="writeDelayMs"]')?.value ?? '750',
+    checks: {},
+  };
+  for (const name of RESTORE_CHECKBOX_NAMES) {
+    const el = form.querySelector(`[name="${name}"]`);
+    if (el) saved.checks[name] = Boolean(el.checked);
+  }
+  writeStorageJson(STORAGE_RESTORE_FORM_KEY, saved);
+}
+
+function applySavedRestoreFormState() {
+  const form = document.getElementById('restore-form');
+  const saved = readStorageJson(STORAGE_RESTORE_FORM_KEY, null);
+  if (!form || !saved || typeof saved !== 'object') return;
+
+  const archiveSelect = form.querySelector('[name="archiveId"]');
+  if (archiveSelect && typeof saved.archiveId === 'string' && saved.archiveId) {
+    if (Array.from(archiveSelect.options).some((opt) => opt.value === saved.archiveId)) {
+      archiveSelect.value = saved.archiveId;
+    }
+  }
+  const targetInput = form.querySelector('[name="targetRepo"]');
+  if (targetInput && typeof saved.targetRepo === 'string') {
+    targetInput.value = saved.targetRepo;
+    targetInput.dispatchEvent(new Event('input'));
+  }
+  const visibilityEl = form.querySelector('[name="visibility"]');
+  if (visibilityEl && typeof saved.visibility === 'string') {
+    visibilityEl.value = saved.visibility;
+  }
+  const concurrencyEl = form.querySelector('[name="concurrency"]');
+  if (concurrencyEl && saved.concurrency !== undefined) {
+    concurrencyEl.value = String(saved.concurrency);
+  }
+  const delayEl = form.querySelector('[name="writeDelayMs"]');
+  if (delayEl && saved.writeDelayMs !== undefined) {
+    delayEl.value = String(saved.writeDelayMs);
+  }
+  if (saved.checks && typeof saved.checks === 'object') {
+    for (const name of RESTORE_CHECKBOX_NAMES) {
+      if (typeof saved.checks[name] === 'boolean') {
+        const el = form.querySelector(`[name="${name}"]`);
+        if (el) el.checked = saved.checks[name];
+      }
+    }
+  }
+  updateRestoreBackupPreview();
+}
+
 function switchMainView(viewName) {
   document.querySelectorAll('.nav-tab').forEach((btn) => {
     btn.classList.toggle('active', btn.dataset.view === viewName);
@@ -77,6 +171,7 @@ function switchMainView(viewName) {
   document.querySelectorAll('.view').forEach((v) => {
     v.classList.toggle('active', v.id === `view-${viewName}`);
   });
+  writeStorageJson(STORAGE_ACTIVE_VIEW_KEY, viewName);
   if (viewName === 'saved-backups') {
     void loadArchives();
   }
@@ -215,8 +310,14 @@ function subscribeToJob(jobId) {
 
   es.addEventListener('snapshot', (ev) => {
     const job = JSON.parse(ev.data);
-    document.getElementById('log-box').textContent = (job.logs || []).join('\n');
+    const box = document.getElementById('log-box');
+    box.textContent = (job.logs || []).join('\n') || 'Waiting to start...';
+    box.scrollTop = box.scrollHeight;
     renderJobState(job);
+    if (job.status !== 'running') {
+      es.close();
+      state.eventSource = null;
+    }
   });
 
   es.addEventListener('progress', (ev) => {
@@ -314,6 +415,7 @@ function updateRestoreBackupPreview() {
 function openRestoreForArchive(archiveId) {
   switchMainView('restore');
   populateRestoreArchiveSelect(archiveId);
+  saveRestoreFormState();
 }
 
 function renderArchivesGrid() {
@@ -945,6 +1047,7 @@ function subscribeToRestoreJob(jobId) {
     state.restoreEventSource.close();
   }
   state.activeRestoreJobId = jobId;
+  writeStorageJson(STORAGE_RESTORE_JOB_KEY, jobId);
   document.getElementById('restore-log-box').textContent = '';
 
   const es = new EventSource(`/api/restores/jobs/${encodeURIComponent(jobId)}/events`);
@@ -952,8 +1055,14 @@ function subscribeToRestoreJob(jobId) {
 
   es.addEventListener('snapshot', (ev) => {
     const job = JSON.parse(ev.data);
-    document.getElementById('restore-log-box').textContent = (job.logs || []).join('\n');
+    const box = document.getElementById('restore-log-box');
+    box.textContent = (job.logs || []).join('\n') || 'Waiting to start...';
+    box.scrollTop = box.scrollHeight;
     renderRestoreJobState(job);
+    if (job.status !== 'running') {
+      es.close();
+      state.restoreEventSource = null;
+    }
   });
 
   es.addEventListener('progress', (ev) => {
@@ -1171,7 +1280,17 @@ async function init() {
     }
   });
 
-  document.getElementById('restore-form').addEventListener('submit', async (e) => {
+  const restoreForm = document.getElementById('restore-form');
+  restoreForm.addEventListener('input', (ev) => {
+    if (ev.target?.id === 'restore-token-input') return;
+    saveRestoreFormState();
+  });
+  restoreForm.addEventListener('change', (ev) => {
+    if (ev.target?.id === 'restore-token-input') return;
+    saveRestoreFormState();
+  });
+
+  restoreForm.addEventListener('submit', async (e) => {
     e.preventDefault();
     const form = e.target;
     const fd = new FormData(form);
@@ -1180,6 +1299,7 @@ async function init() {
       alert('Please select a source backup archive (or import a .zip file).');
       return;
     }
+    saveRestoreFormState();
 
     const payload = {
       archiveId,
@@ -1327,6 +1447,47 @@ async function init() {
   void refreshRateLimit(true);
   setInterval(() => void refreshRateLimit(false), 15000);
   await loadArchives();
+
+  const savedView = readStorageJson(STORAGE_ACTIVE_VIEW_KEY, null);
+  if (savedView === 'new-backup' || savedView === 'saved-backups' || savedView === 'restore') {
+    switchMainView(savedView);
+  }
+  applySavedRestoreFormState();
+
+  try {
+    const [restoresData, backupsData] = await Promise.all([
+      apiJson('/api/restores/jobs').catch(() => ({ jobs: [] })),
+      apiJson('/api/backups/jobs').catch(() => ({ jobs: [] })),
+    ]);
+
+    const restoreJobs = restoresData.jobs || [];
+    const savedJobId = readStorageJson(STORAGE_RESTORE_JOB_KEY, null);
+    const restoreJob =
+      restoreJobs.find((j) => j.status === 'running' && j.id === savedJobId) ||
+      restoreJobs.find((j) => j.status === 'running') ||
+      restoreJobs.find((j) => j.id === savedJobId) ||
+      restoreJobs[0];
+
+    if (restoreJob) {
+      writeStorageJson(STORAGE_RESTORE_JOB_KEY, restoreJob.id);
+      if (restoreJob.status === 'running') {
+        subscribeToRestoreJob(restoreJob.id);
+      } else {
+        state.activeRestoreJobId = restoreJob.id;
+        const box = document.getElementById('restore-log-box');
+        box.textContent = (restoreJob.logs || []).join('\n') || 'Waiting to start...';
+        box.scrollTop = box.scrollHeight;
+        renderRestoreJobState(restoreJob);
+      }
+    }
+
+    const runningBackup = (backupsData.jobs || []).find((j) => j.status === 'running');
+    if (runningBackup) {
+      subscribeToJob(runningBackup.id);
+    }
+  } catch {
+    // Ignore job state recovery error
+  }
 }
 
 void init();

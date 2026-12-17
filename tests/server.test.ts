@@ -10,7 +10,7 @@ import type { BackupManifest } from '../src/core/types.js';
 import { createZipArchive } from '../src/core/zipPackager.js';
 import { createApp } from '../src/server/index.js';
 import { SecondaryRateTracker } from '../src/server/secondaryRateTracker.js';
-import { saveRateLimit, TOKEN_FILE_NAME } from '../src/server/tokenStore.js';
+import { saveLastRestoreJob, saveRateLimit, TOKEN_FILE_NAME } from '../src/server/tokenStore.js';
 import AdmZip from 'adm-zip';
 
 describe('Express API server', () => {
@@ -438,6 +438,81 @@ describe('Express API server', () => {
       assert.equal(cleared.snapshot.hourlyBlockedUntil, null);
     } finally {
       await removeDirForce(trackerDir);
+    }
+  });
+
+  it('persists last restore job across server relaunches and marks interrupted running jobs cancelled', async () => {
+    const restorePersistDir = await fs.mkdtemp(path.join(os.tmpdir(), 'gitvault-restore-persist-'));
+    try {
+      await saveLastRestoreJob(restorePersistDir, {
+        id: 'job-completed-1',
+        backupId: archiveId,
+        targetRepo: 'owner/restored',
+        status: 'completed',
+        stage: 'completed',
+        percent: 100,
+        message: 'Restore completed for owner/restored',
+        logs: ['[00:00:01] Done!'],
+        startedAt: '2026-12-17T00:00:00.000Z',
+        finishedAt: '2026-12-17T00:05:00.000Z',
+      });
+
+      const rawConfig = await fs.readFile(path.join(restorePersistDir, TOKEN_FILE_NAME), 'utf8');
+      assert.match(rawConfig, /job-completed-1/);
+      assert.doesNotMatch(rawConfig, /"token"/);
+
+      const { app: app1 } = createApp(restorePersistDir);
+      const srv1 = app1.listen(0, '127.0.0.1');
+      await new Promise<void>((resolve) => srv1.once('listening', resolve));
+      const addr1 = srv1.address() as AddressInfo;
+      try {
+        const res = await fetch(`http://127.0.0.1:${addr1.port}/api/restores/jobs`);
+        assert.equal(res.status, 200);
+        const body = (await res.json()) as {
+          jobs: Array<{ id: string; status: string; percent: number; message: string; logs: string[] }>;
+        };
+        assert.equal(body.jobs.length, 1);
+        assert.equal(body.jobs[0].id, 'job-completed-1');
+        assert.equal(body.jobs[0].status, 'completed');
+        assert.equal(body.jobs[0].percent, 100);
+        assert.deepEqual(body.jobs[0].logs, ['[00:00:01] Done!']);
+      } finally {
+        await new Promise<void>((resolve, reject) => srv1.close((err) => (err ? reject(err) : resolve())));
+      }
+
+      // Now simulate an interrupted running job when the server relaunches
+      await saveLastRestoreJob(restorePersistDir, {
+        id: 'job-running-2',
+        backupId: archiveId,
+        targetRepo: 'owner/restored',
+        status: 'running',
+        stage: 'issues',
+        percent: 55,
+        message: 'Creating issue #500...',
+        logs: ['[00:01:00] Creating issue #500...'],
+        startedAt: '2026-12-17T00:10:00.000Z',
+      });
+
+      const { app: app2 } = createApp(restorePersistDir);
+      const srv2 = app2.listen(0, '127.0.0.1');
+      await new Promise<void>((resolve) => srv2.once('listening', resolve));
+      const addr2 = srv2.address() as AddressInfo;
+      try {
+        const res = await fetch(`http://127.0.0.1:${addr2.port}/api/restores/jobs`);
+        assert.equal(res.status, 200);
+        const body = (await res.json()) as {
+          jobs: Array<{ id: string; status: string; message: string; logs: string[] }>;
+        };
+        assert.equal(body.jobs.length, 1);
+        assert.equal(body.jobs[0].id, 'job-running-2');
+        assert.equal(body.jobs[0].status, 'cancelled');
+        assert.match(body.jobs[0].message, /Server restarted while restore was running/);
+        assert.equal(body.jobs[0].logs.length, 2);
+      } finally {
+        await new Promise<void>((resolve, reject) => srv2.close((err) => (err ? reject(err) : resolve())));
+      }
+    } finally {
+      await removeDirForce(restorePersistDir);
     }
   });
 });
